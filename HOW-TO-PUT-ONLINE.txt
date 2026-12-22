@@ -1,0 +1,15 @@
+Tentwell Crew home-screen app
+========================
+These files make the crew app installable as "Tentwell Crew" with its own icon. They need to be online at a
+web address before phones can install them. Free option (about 10 minutes, one time):
+
+1. Go to github.com and sign in (or create a free account).
+2. Click + (top right) > New repository. Name it: tentwell-crew. Choose Public. Click Create repository.
+3. On the next page click "uploading an existing file". Drag in everything in this folder
+   EXCEPT this text file. Click Commit changes.
+4. In the repository click Settings > Pages. Under "Branch" choose main and / (root). Click Save.
+5. After a minute the page shows your link, like  https://YOUR-NAME.github.io/tentwell-crew/
+   That is the link (and QR code) to give the crew.
+
+To change the icon later, replace the icon-*.png and apple-touch-icon.png files with the same names.
+These files are NOT uploaded by deploy.cmd; only the src folder goes to Google.

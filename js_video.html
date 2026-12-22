@@ -1,0 +1,233 @@
+/* ---------- Walkthrough video after setup (up to 60 seconds) ---------- */
+const VID_MAX = 60;
+const VUP = {};
+let VREC = null;
+function vidFmt(s) { s = Math.max(0, Math.round(s || 0)); return Math.floor(s / 60) + ':' + pad(s % 60); }
+function vidPu(j) { return /PU/.test(String(j.delPu || '')) && !/DEL/.test(String(j.delPu || '')); }
+function vidRowInner(j) {
+  const v = j.video || {}, u = VUP[j.key];
+  if (u && !u.done) {
+    if (u.err) return `<div class="st"><b>Video didn’t send.</b> ${esc(u.err)}</div><div class="vidbtns"><button class="sbtn fill" data-act="vidretry" data-key="${esc(j.key)}">Try again</button><button class="sbtn gray" data-act="vidrec" data-key="${esc(j.key)}">Record again</button></div>`;
+    return `<div class="st"><b>Sending video…</b> ${u.pct || 0}%${u.slow ? ' · slow signal, keep the app open' : ''}<div class="vidbar"><span style="width:${u.pct || 0}%"></span></div></div>`;
+  }
+  if (v.url) {
+    return `<div class="st"><span class="ok">${icon('check')} ${vidPu(j) ? 'Pickup' : 'Setup'} walkthrough</span> ${v.secs ? vidFmt(v.secs) + ' · ' : ''}${esc(v.by || '')}${v.at ? ' · ' + esc(v.at) : ''}</div>
+      <div class="vidbtns"><button class="sbtn gray" data-act="vplay" data-url="${esc(v.url)}" data-t="${vidPu(j) ? 'Pickup' : 'Setup'} walkthrough · ${esc(j.jobName)}">Watch</button><button class="sbtn gray" data-act="vidrec" data-key="${esc(j.key)}">Redo</button></div>`;
+  }
+  return `<div class="st"><b>${vidPu(j) ? 'Pickup' : 'Setup'} walkthrough video</b><br><span class="muted">${vidPu(j) ? 'When you arrive, before you touch anything: film every item, the count and any damage. Up to 60 seconds.' : 'After setup, film the whole setup, the count and anything damaged. Up to 60 seconds.'}</span></div>
+    <button class="sbtn fill" data-act="vidrec" data-key="${esc(j.key)}">${icon('video')}Record</button>`;
+}
+function vidRow(j) {
+  if (!j.video) return '';
+  return `<div class="siterow vidrow" data-vid="${esc(j.key)}">${vidRowInner(j)}</div>`;
+}
+function vidRedraw(key) {
+  const f = lcFind(key);
+  const row = document.querySelector(`.vidrow[data-vid="${CSS.escape(key)}"]`);
+  if (f && row) row.innerHTML = vidRowInner(f.j);
+}
+
+/* Recorder: the in-app camera when it's allowed (stops by itself at 60 seconds), else the phone's camera or gallery. */
+function vidPickType() {
+  const L = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  if (typeof MediaRecorder === 'undefined') return null;
+  for (const t of L) { try { if (MediaRecorder.isTypeSupported(t)) return t; } catch (e) {} }
+  return '';
+}
+async function openVidRec(key) {
+  const f = lcFind(key);
+  if (!f) return;
+  if (VUP[key] && !VUP[key].done && !VUP[key].err) { toast('This video is still sending.', true); return; }
+  closeVidRec();
+  const sheet = document.createElement('div');
+  sheet.className = 'camsheet vidsheet';
+  sheet.setAttribute('role', 'dialog');
+  sheet.setAttribute('aria-label', 'Record walkthrough video');
+  sheet.innerHTML = `<video class="vlive" playsinline autoplay muted></video>
+    <div class="camtop"><button type="button" class="camx" data-act="vidclose" aria-label="Close">${icon('x')}</button><span class="camcount vtime" aria-live="polite">${esc(f.j.jobName)}</span><span style="width:44px"></span></div>
+    <div class="cammsg" hidden></div>
+    <div class="cambar"><div class="vhint">${vidPu(f.j) ? 'Film every item and any damage' : 'Walk the whole setup'}</div><button type="button" class="shutter vshut" data-act="vidshut" aria-label="Start recording"><span></span></button><div></div></div>`;
+  document.body.appendChild(sheet);
+  VREC = { key, sheet, stream: null, rec: null, chunks: [], t0: 0, timer: null, type: '' };
+  const type = vidPickType();
+  const fallback = (why) => {
+    const msg = sheet.querySelector('.cammsg');
+    msg.hidden = false;
+    msg.innerHTML = `<p>${esc(why)} Use your phone’s camera instead. Keep it to 60 seconds.</p>
+      <label class="camera">${icon('video')}Record with phone camera<input type="file" accept="video/&#42;" capture="environment" data-video="${esc(key)}"></label>
+      <label class="camera alt">${icon('photo')}Pick from gallery<input type="file" accept="video/&#42;" data-video="${esc(key)}"></label>`;
+    sheet.classList.add('nocam');
+  };
+  if (type === null || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { fallback('This phone can’t record inside the app.'); return; }
+  let stream = null;
+  const want = { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } };
+  try { stream = await navigator.mediaDevices.getUserMedia({ video: want, audio: true }); }
+  catch (e) { try { stream = await navigator.mediaDevices.getUserMedia({ video: want, audio: false }); } catch (e2) { stream = null; if (VREC && VREC.sheet === sheet) fallback(e2 && e2.name === 'NotAllowedError' ? 'The camera isn’t allowed for Tentwell Crew.' : 'The camera couldn’t start.'); return; } }
+  if (!VREC || VREC.sheet !== sheet) { stream.getTracks().forEach((t) => t.stop()); return; }
+  VREC.stream = stream;
+  VREC.type = type;
+  const v = sheet.querySelector('.vlive');
+  v.srcObject = stream;
+  await v.play().catch(() => {});
+}
+function vidShutter() {
+  if (!VREC || !VREC.stream) return;
+  if (VREC.rec) { vidStop(); return; }
+  let rec;
+  try { rec = VREC.type ? new MediaRecorder(VREC.stream, { mimeType: VREC.type, videoBitsPerSecond: 2500000, audioBitsPerSecond: 64000 }) : new MediaRecorder(VREC.stream, { videoBitsPerSecond: 2500000 }); }
+  catch (e) { try { rec = new MediaRecorder(VREC.stream); } catch (e2) { toast('This phone can’t record inside the app. Close and try the phone camera.', true); return; } }
+  VREC.rec = rec; VREC.chunks = []; VREC.t0 = Date.now();
+  rec.ondataavailable = (ev) => { if (ev.data && ev.data.size) VREC.chunks.push(ev.data); };
+  rec.onstop = () => vidRecorded();
+  rec.start(1000);
+  const sh = VREC.sheet;
+  sh.classList.add('recording');
+  sh.querySelector('.vshut').setAttribute('aria-label', 'Stop recording');
+  sh.querySelector('.vhint').textContent = 'Tap to stop';
+  const tick = () => {
+    if (!VREC || !VREC.rec) return;
+    const s = (Date.now() - VREC.t0) / 1000;
+    sh.querySelector('.vtime').innerHTML = `<span class="recdot"></span>${vidFmt(s)} / 1:00`;
+    if (s >= VID_MAX) vidStop();
+  };
+  tick();
+  VREC.timer = setInterval(tick, 250);
+}
+function vidStop() {
+  if (!VREC || !VREC.rec) return;
+  clearInterval(VREC.timer);
+  VREC.secs = (Date.now() - VREC.t0) / 1000;
+  try { VREC.rec.stop(); } catch (e) { vidRecorded(); }
+}
+function vidRecorded() {
+  if (!VREC) return;
+  const type = (VREC.rec && VREC.rec.mimeType) || VREC.type || 'video/webm';
+  const blob = new Blob(VREC.chunks, { type: type.split(';')[0] });
+  const key = VREC.key, secs = Math.min(VID_MAX, VREC.secs || 0);
+  if (VREC.stream) VREC.stream.getTracks().forEach((t) => t.stop());
+  VREC.stream = null; VREC.rec = null;
+  if (!blob.size) { toast('Nothing was recorded. Try again.', true); closeVidRec(); return; }
+  vidReview(key, blob, secs);
+}
+/* Watch it back before sending. */
+function vidReview(key, blob, secs) {
+  if (!VREC) return;
+  const sh = VREC.sheet;
+  sh.classList.remove('recording', 'nocam');
+  VREC.blob = blob; VREC.secs = secs;
+  const url = URL.createObjectURL(blob);
+  VREC.url = url;
+  sh.innerHTML = `<div class="camtop"><button type="button" class="camx" data-act="vidclose" aria-label="Close">${icon('x')}</button><span class="camcount">${secs ? vidFmt(secs) + ' · ' : ''}${(blob.size / 1048576).toFixed(1)} MB</span><span style="width:44px"></span></div>
+    <video class="vlive" playsinline controls src="${url}"></video>
+    <div class="cambar vreview"><button type="button" class="camdone gray" data-act="vidagain">Record again</button><div></div><button type="button" class="camdone" data-act="vidsend">Send video</button></div>`;
+}
+function closeVidRec() {
+  if (!VREC) return;
+  clearInterval(VREC.timer);
+  if (VREC.rec) { try { VREC.rec.onstop = null; VREC.rec.stop(); } catch (e) {} }
+  if (VREC.stream) VREC.stream.getTracks().forEach((t) => t.stop());
+  if (VREC.url) { try { URL.revokeObjectURL(VREC.url); } catch (e) {} }
+  if (VREC.sheet) VREC.sheet.remove();
+  VREC = null;
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden && VREC && VREC.rec) vidStop(); });
+
+/* A video from the phone's camera app or gallery: check the length first. */
+function vidLength(file) {
+  return new Promise((resolve) => {
+    let done = false;
+    const v = document.createElement('video');
+    const url = URL.createObjectURL(file);
+    const end = (s) => { if (done) return; done = true; try { URL.revokeObjectURL(url); } catch (e) {} resolve(s); };
+    v.preload = 'metadata';
+    v.onloadedmetadata = () => end(isFinite(v.duration) ? v.duration : null);
+    v.onerror = () => end(null);
+    setTimeout(() => end(null), 5000);
+    v.src = url;
+  });
+}
+async function onVideoFile(input) {
+  const key = input.dataset.video, file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  const secs = await vidLength(file);
+  if (secs != null && secs > VID_MAX + 5) { toast(`That video is ${vidFmt(secs)}. Keep it to 60 seconds and record again.`, true); return; }
+  if (!VREC || VREC.key !== key) { closeVidRec(); VREC = { key, sheet: document.createElement('div') }; VREC.sheet.className = 'camsheet vidsheet'; document.body.appendChild(VREC.sheet); }
+  vidReview(key, file, secs || 0);
+}
+
+/* Sending: the server opens a Drive upload; the phone sends the file there in pieces (or through the app if Drive won't take it directly). */
+function vidSendFromReview() {
+  if (!VREC || !VREC.blob) return;
+  const key = VREC.key, blob = VREC.blob, secs = VREC.secs;
+  closeVidRec();
+  VUP[key] = { blob, secs, pct: 0 };
+  vidRedraw(key);
+  vidUpload(key);
+}
+function vidB64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] || '');
+    r.onerror = () => reject(new Error('Could not read the video on this phone.'));
+    r.readAsDataURL(blob);
+  });
+}
+async function vidUpload(key) {
+  const u = VUP[key];
+  if (!u || u.busy) return;
+  u.busy = true; u.err = ''; vidRedraw(key);
+  const size = u.blob.size;
+  try {
+    if (!u.id) {
+      const type = String(u.blob.type || 'video/mp4').split(';')[0];
+      const r = await callT('startVideoUpload', 30000, PIN, { key, size, type, secs: u.secs || null, origin: location.origin, by: SIGNED || ME || '' });
+      if (!r.ok) throw new Error(r.message);
+      u.id = r.id; u.url = r.url; u.piece = r.piece || 4194304; u.next = 0; u.relay = false;
+    } else {
+      const s = await callT('videoUploadStatus', 30000, PIN, u.id); /* picking up again: where did Drive get to? */
+      if (s.done) u.fin = s; else u.next = s.next || 0;
+    }
+    let fin = u.fin || null, tries = 0;
+    while (u.next < size && !fin) {
+      const end = Math.min(size, u.next + (u.relay ? u.piece : u.piece * 2));
+      const part = u.blob.slice(u.next, end);
+      const t0 = Date.now();
+      try {
+        if (!u.relay) {
+          let res;
+          try { res = await fetch(u.url, { method: 'PUT', headers: { 'Content-Range': `bytes ${u.next}-${end - 1}/${size}` }, body: part }); }
+          catch (e) { if (u.next === 0) { u.relay = true; const s = await callT('videoUploadStatus', 30000, PIN, u.id); if (s.done) { fin = s; break; } u.next = s.next || 0; continue; } throw e; }
+          if (res.status === 200 || res.status === 201) { fin = await callT('finishVideoUpload', 60000, PIN, u.id); break; }
+          if (res.status !== 308 && !res.ok) throw new Error('Drive said ' + res.status);
+          u.next = end;
+        } else {
+          const r = await callT('relayVideoPiece', 120000, PIN, u.id, u.next, await vidB64(part));
+          if (r.done) { fin = r; break; }
+          u.next = r.next || end;
+        }
+        tries = 0;
+        u.slow = Date.now() - t0 > 20000;
+      } catch (e) {
+        if (++tries > 3) throw e;
+        await new Promise((ok) => setTimeout(ok, 2000 * tries));
+        try { const s = await callT('videoUploadStatus', 30000, PIN, u.id); if (s.done) { fin = s; break; } u.next = s.next || 0; } catch (e2) {}
+      }
+      u.pct = Math.min(99, Math.round((u.next / size) * 100));
+      vidRedraw(key);
+    }
+    if (!fin) fin = await callT('finishVideoUpload', 60000, PIN, u.id);
+    if (!fin || !fin.ok) throw new Error((fin && fin.message) || 'The video didn’t finish sending.');
+    const f = lcFind(key);
+    if (f) f.j.video = fin.video;
+    delete VUP[key];
+    vidRedraw(key);
+    toast(fin.message || 'Walkthrough video saved');
+  } catch (e) {
+    const m = (e && e.message) || String(e);
+    u.err = isNetErr(e) ? 'No signal. Keep the app open and tap Try again.' : /expired/i.test(m) ? m : m.slice(0, 120);
+    if (/expired|lost this upload|Record it again/i.test(m)) u.id = null;
+    vidRedraw(key);
+  } finally { u.busy = false; }
+}
+window.addEventListener('beforeunload', (e) => { if (Object.keys(VUP).some((k) => !VUP[k].err)) { e.preventDefault(); e.returnValue = ''; } });

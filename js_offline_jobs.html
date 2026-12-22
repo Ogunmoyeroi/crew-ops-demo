@@ -1,0 +1,818 @@
+/* ---------- Offline: saved schedule, outbox, auto-send ---------- */
+const OUTBOX_KEY = 'twOutbox';
+const PHONE_KEY = 'twPhoneStamps';
+function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
+function read(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }
+function outbox() { return read(OUTBOX_KEY, []); }
+function newId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 9); }
+function isOffline() { return navigator.onLine === false; }
+function isNetErr(e) {
+  const m = (e && e.message) || String(e);
+  return /network|http 0|connection|timed? ?out|failed to fetch|offline|load failed/i.test(m);
+}
+function callT(fn, ms, ...args) {
+  return Promise.race([call(fn, ...args), new Promise((_, rej) => setTimeout(() => rej(new Error('Timed out')), ms))]);
+}
+/* ---------- Older days: back up to 90 days (the office a year), view-only before yesterday ---------- */
+function pastDays() { return SIGNED && isOfficeRole(ROLE) ? 365 : 90; }
+function offsetForKey(k) {
+  const p = String(k || '').split('-').map(Number);
+  if (p.length !== 3 || !p[0]) return null;
+  const t = new Date(); t.setHours(12, 0, 0, 0);
+  const d = new Date(p[0], p[1] - 1, p[2], 12);
+  return Math.round((d - t) / 86400000);
+}
+function shortDay(k) { const p = k.split('-').map(Number); return new Date(p[0], p[1] - 1, p[2]).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }); }
+function dayNavHtml() {
+  const min = dayKeyFor(-pastDays()), max = dayKeyFor(pastDays() > 90 ? 400 : 28);
+  const older = OFFSET < -1 || OFFSET > 1;
+  return `<div class="daynav">${OFFSET > -pastDays() ? `<button type="button" class="dnbtn" data-act="dayshift" data-d="-1">${icon('chevL')}Earlier</button>` : '<span></span>'}
+    <button type="button" class="dnpick${older ? ' on' : ''}" data-act="daypick" data-min="${min}" data-max="${max}">${icon('calendar')}<span>${older ? esc(shortDay(dayKeyFor(OFFSET))) : 'Pick a day'}</span></button>
+    ${OFFSET < -1 ? `<button type="button" class="dnbtn" data-act="dayshift" data-d="1">Later${icon('chevR')}</button>` : '<span></span>'}</div>`;
+}
+/* Our own month calendar: the phone's and browser's built-in date picker doesn't open inside Google's app frame. */
+function dayPickSheet(b) {
+  const min = b.dataset.min, max = b.dataset.max, today = dayKeyFor(0), cur = dayKeyFor(OFFSET);
+  const p = cur.split('-').map(Number);
+  let y = p[0], m = p[1] - 1;
+  const wrap = document.createElement('div');
+  wrap.className = 'sheetwrap';
+  const key = (yy, mm, dd) => yy + '-' + String(mm + 1).padStart(2, '0') + '-' + String(dd).padStart(2, '0');
+  const draw = () => {
+    const first = new Date(y, m, 1), days = new Date(y, m + 1, 0).getDate(), lead = first.getDay();
+    const mk = key(y, m, 1).slice(0, 7);
+    const cells = [];
+    for (let i = 0; i < lead; i++) cells.push('<span></span>');
+    for (let dd = 1; dd <= days; dd++) {
+      const k = key(y, m, dd), off = k < min || k > max;
+      cells.push(`<button type="button" class="dpd${k === cur ? ' on' : ''}${k === today ? ' today' : ''}" data-k="${k}"${off ? ' disabled' : ''}>${dd}</button>`);
+    }
+    wrap.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="Pick a day"><div class="sheetpanel dpp">
+      <div class="dphd"><button type="button" class="dpnav" data-n="-1"${mk <= min.slice(0, 7) ? ' disabled' : ''} aria-label="Earlier month">${icon('chevL')}</button>
+        <b>${first.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}</b>
+        <button type="button" class="dpnav" data-n="1"${mk >= max.slice(0, 7) ? ' disabled' : ''} aria-label="Later month">${icon('chevR')}</button></div>
+      <div class="dpgrid dpw">${['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((w) => `<span>${w}</span>`).join('')}</div>
+      <div class="dpgrid">${cells.join('')}</div>
+      <button type="button" class="linkbtn dptoday" data-k="${today}">Go to today</button></div>
+      <button class="cancel" type="button" data-x="1">Cancel</button></div>`;
+  };
+  draw();
+  const close = () => { wrap.classList.remove('show'); setTimeout(() => wrap.remove(), 300); };
+  wrap.addEventListener('click', (e) => {
+    if (e.target === wrap || e.target.closest('[data-x]')) { close(); return; }
+    const n = e.target.closest('.dpnav');
+    if (n && !n.disabled) { m += Number(n.dataset.n); if (m < 0) { m = 11; y--; } if (m > 11) { m = 0; y++; } draw(); wrap.classList.add('show'); return; }
+    const d = e.target.closest('[data-k]');
+    if (d && !d.disabled) { const off = offsetForKey(d.dataset.k); close(); if (off != null) { OFFSET = off; RETURN_TO = null; loadJobs(); } }
+  });
+  document.body.appendChild(wrap);
+  requestAnimationFrame(() => wrap.classList.add('show'));
+}
+function dayKeyFor(offset) {
+  const d = new Date();
+  d.setDate(d.getDate() + offset);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+function fmtClockMs(ms) { const d = new Date(ms); return fmt12(`${pad(d.getHours())}:${pad(d.getMinutes())}`); }
+
+function phoneStampsFor(key) { return (read(PHONE_KEY, {})[key]) || {}; }
+function setPhoneStamp(key, field, t) {
+  const all = read(PHONE_KEY, {});
+  all[key] = Object.assign(all[key] || {}, { [field]: t });
+  save(PHONE_KEY, all);
+}
+function clearPhoneStamps(key) { const all = read(PHONE_KEY, {}); delete all[key]; save(PHONE_KEY, all); }
+
+/* Photos waiting to send live in the phone's larger IndexedDB storage. */
+let PHOTO_DB = null;
+function idb() {
+  return new Promise((resolve) => {
+    if (PHOTO_DB) { resolve(PHOTO_DB); return; }
+    try {
+      const req = indexedDB.open('twPhotos', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('p');
+      req.onsuccess = () => { PHOTO_DB = req.result; resolve(PHOTO_DB); };
+      req.onerror = () => resolve(null);
+    } catch (e) { resolve(null); }
+  });
+}
+async function idbDo(mode, fnName, ...args) {
+  const db = await idb();
+  if (!db) return mode === 'readonly' ? null : false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction('p', mode);
+      const req = tx.objectStore('p')[fnName](...args);
+      tx.oncomplete = () => resolve(mode === 'readonly' ? (req.result || null) : true);
+      tx.onerror = () => resolve(mode === 'readonly' ? null : false);
+    } catch (e) { resolve(mode === 'readonly' ? null : false); }
+  });
+}
+const idbPut = (k, v) => idbDo('readwrite', 'put', v, k);
+const idbGet = (k) => idbDo('readonly', 'get', k);
+const idbDel = (k) => idbDo('readwrite', 'delete', k);
+
+async function queueItem(fn, payload, label) {
+  const item = { id: payload.clientId, fn, payload, label, savedAt: payload.savedAt, error: '' };
+  const others = outbox().filter((x) => x.id !== item.id);
+  const field = payload.photo ? 'photo' : (payload.photos || []).length ? 'photos' : '';
+  if (field) {
+    const ref = 'ph:' + payload.clientId;
+    if (await idbPut(ref, payload[field])) {
+      item.payload = Object.assign({}, payload, { [field]: field === 'photo' ? null : [], photoRef: ref, photoField: field });
+      if (save(OUTBOX_KEY, others.concat([item]))) return 'queued';
+      await idbDel(ref);
+      item.payload = payload;
+    }
+  }
+  if (save(OUTBOX_KEY, others.concat([item]))) return 'queued';
+  item.payload = Object.assign({}, payload, { photos: [] });
+  if (save(OUTBOX_KEY, others.concat([item]))) return 'queued-nophotos';
+  return '';
+}
+
+async function payloadForSend(item) {
+  const p = item.payload;
+  if (!p.photoRef) return p;
+  const field = p.photoField || 'photos';
+  const data = await idbGet(p.photoRef);
+  const out = Object.assign({}, p, { [field]: data || (field === 'photo' ? null : []) });
+  delete out.photoRef;
+  delete out.photoField;
+  return out;
+}
+
+/** Sends the report or time sheet right away, then queues each photo to upload in the background. */
+async function deliverWithPhotos(fn, payload, label, photos, meta) {
+  payload.photos = [];
+  payload.photoCount = photos.length;
+  const r = await deliver(fn, payload, label);
+  const nums = {};
+  for (const ph of photos) {
+    nums[ph.tag] = (nums[ph.tag] || 0) + 1;
+    const item = Object.assign({ clientId: newId(), savedAt: Date.now(), photo: ph, photoTag: ph.tag, photoNumber: nums[ph.tag], reportId: payload.clientId }, meta);
+    await queueItem('uploadPhoto', item, 'Photo for ' + (meta.jobName || meta.vehicle));
+  }
+  if (photos.length) { updateBanner(); flushOutbox(); }
+  return r;
+}
+
+function pendingTruckPhotos(dateKey, vehicle) {
+  const tags = {};
+  outbox().forEach((x) => {
+    if (!x.error && x.fn === 'uploadPhoto' && x.payload.kind === 'truck' && x.payload.dateKey === dateKey && x.payload.vehicle === vehicle) tags[x.payload.photoTag] = true;
+  });
+  return tags;
+}
+
+async function deliver(fn, payload, label) {
+  payload.clientId = payload.clientId || newId();
+  payload.savedAt = payload.savedAt || Date.now();
+  // Instant reports: with signal, a new report goes into the outbox and sends in the background,
+  // so the crew is back on the jobs list right away. (Edits and time sheets still wait for the answer.)
+  if (!isOffline() && fn === 'submitReport' && !payload.managerEdit) {
+    const q = await queueItem(fn, payload, label);
+    if (q) {
+      save(OUTBOX_KEY, outbox().map((x) => (x.id === payload.clientId ? Object.assign(x, { bg: true }) : x)));
+      flushOutbox();
+      return 'sent';
+    }
+  }
+  if (!isOffline()) {
+    try { await callT(fn, 25000, PIN, payload); return 'sent'; } catch (e) { if (!isNetErr(e)) throw e; }
+  }
+  const r = await queueItem(fn, payload, label);
+  if (!r) throw new Error('This phone’s storage is full, so the report could not be saved. Try again with signal.');
+  updateBanner();
+  return r;
+}
+
+/** Instant taps (Arrived, Leaving site, Now…): the time is already on the phone; this sends it in the background. */
+function sendTap(key, field, t) {
+  const item = { id: newId(), fn: 'stampTime', label: 'Time tap', savedAt: Date.now(), error: '' };
+  item.payload = { clientId: item.id, savedAt: item.savedAt, key, field, at: t };
+  save(OUTBOX_KEY, outbox().concat([item]));
+  flushOutbox();
+}
+const QUIET_FNS = ['stampTime'];
+/** Waits (a few seconds at most) for background sends to finish, e.g. before undoing a tap. */
+async function waitFlush() { for (let i = 0; i < 40 && FLUSHING; i++) await new Promise((r) => setTimeout(r, 250)); }
+
+let FLUSHING = false;
+async function flushOutbox() {
+  if (FLUSHING || !PIN || isOffline()) { updateBanner(); return; }
+  if (!outbox().some((x) => !x.error)) { updateBanner(); return; }
+  FLUSHING = true;
+  let sent = 0;
+  let bgSent = 0; // reports already shown as sent: no second toast
+  let photos = 0;
+  const tried = {};
+  try {
+    for (;;) {
+      const item = outbox().find((x) => !x.error && !tried[x.id]);
+      if (!item) break;
+      tried[item.id] = true;
+      updateBanner('sending');
+      try {
+        if (item.fn === 'stampTime') await callT('stampTime', 30000, PIN, item.payload);
+        else await callT(item.fn, item.fn === 'uploadPhoto' ? 60000 : 30000, PIN, await payloadForSend(item));
+        if (item.fn === 'uploadPhoto') photos++; else if (item.bg) bgSent++; else if (QUIET_FNS.indexOf(item.fn) === -1) sent++;
+        save(OUTBOX_KEY, outbox().filter((x) => x.id !== item.id));
+        if (item.payload.photoRef) idbDel(item.payload.photoRef);
+      } catch (e) {
+        const msg = (e && e.message) || String(e);
+        if (isNetErr(e) || msg.indexOf('PIN') !== -1) break;
+        save(OUTBOX_KEY, outbox().map((x) => (x.id === item.id ? Object.assign(x, { error: msg }) : x)));
+      }
+    }
+  } finally { FLUSHING = false; }
+  updateBanner();
+  const ph = `${photos} ${photos === 1 ? 'photo' : 'photos'}`;
+  if (sent) toast(`✓ Sent ${sent} saved ${sent === 1 ? 'item' : 'items'}${photos ? ` and ${ph}` : ''}`);
+  else if (photos) toast(`✓ ${ph} uploaded`);
+  if ((sent || bgSent) && VIEW === 'list') loadJobs(true);
+}
+
+function updateBanner(mode) {
+  const el = $('#net');
+  if (!el) return;
+  const box = outbox();
+  const waiting = box.filter((x) => !x.error);
+  const failed = box.filter((x) => x.error);
+  const off = isOffline();
+  const n = waiting.length;
+  const nPh = waiting.filter((x) => x.fn === 'uploadPhoto').length;
+  const nTap = waiting.filter((x) => QUIET_FNS.indexOf(x.fn) !== -1).length;
+  const nIt = n - nPh - nTap;
+  const parts = [];
+  if (nIt) parts.push(`${nIt} ${nIt === 1 ? 'report or time sheet' : 'reports and time sheets'}`);
+  if (nPh) parts.push(`${nPh} ${nPh === 1 ? 'photo' : 'photos'}`);
+  if (nTap && off) parts.push(`${nTap} ${nTap === 1 ? 'time tap' : 'time taps'}`);
+  const items = parts.join(' and ');
+  let html = '';
+  if (off) html = `<span>${icon('nosignal')}No signal. ${n ? `${items} saved on this phone will send when signal comes back.` : 'You can still fill out reports.'}</span>`;
+  else if (!items) html = ''; // only time taps going out in the background: nothing to show
+  else if (mode === 'sending') html = `<span>${icon('upload')}${nIt ? 'Sending' : 'Uploading'} ${items}…</span>`;
+  else if (n) html = `<span>${icon('upload')}${items} waiting to send</span><button data-act="flush">Send now</button>`;
+  failed.forEach((f) => {
+    html += `<div class="netfail">${icon('alert')}<span style="flex:1">${esc(f.label)} couldn’t send: ${esc(f.error)}</span><button data-act="drop" data-id="${esc(f.id)}">Remove</button></div>`;
+  });
+  el.innerHTML = html;
+  el.hidden = !html;
+  el.className = 'netbar' + (off ? ' off' : '');
+  document.documentElement.style.setProperty('--hh', document.querySelector('header').offsetHeight + 'px');
+}
+
+/** Shows what is waiting in the outbox on the jobs list. */
+function applyOutbox(d) {
+  outbox().forEach((item) => {
+    if (item.error) return;
+    const p = item.payload;
+    d.vehicles.forEach((v) => {
+      if (item.fn === 'submitReport') {
+        v.jobs.forEach((j) => { if (j.key === p.key) j.status = 'Queued'; });
+      } else if (item.fn === 'saveTruckDay' && p.dateKey === d.dateKey && p.vehicle === v.vehicle) {
+        const t = v.truck = Object.assign({}, v.truck || {});
+        if (p.driver) t.driver = p.driver;
+        if (p.timeOut) { t.timeOut = fmt12(p.timeOut); t.timeOut24 = p.timeOut; }
+        if (p.mileageOut) t.mileageOut = p.mileageOut;
+        if (p.timeIn) { t.timeIn = fmt12(p.timeIn); t.timeIn24 = p.timeIn; }
+        if (p.mileageIn) t.mileageIn = p.mileageIn;
+        if (p.notes) t.notes = p.notes;
+        if (p.fueled) { t.fueled = p.fueled; t.noFuelReason = p.noFuelReason; }
+        t.queued = true;
+      } else if (item.fn === 'uploadPhoto' && p.kind === 'truck' && p.dateKey === d.dateKey && p.vehicle === v.vehicle) {
+        const t = v.truck = Object.assign({}, v.truck || {});
+        if (p.photoTag === 'fuel') t.hasFuelPhoto = true;
+        if (p.photoTag === 'truckBack') t.hasBackPhoto = true;
+      }
+    });
+  });
+  return d;
+}
+
+/* ---------- Live updates ---------- */
+let SEEN_VER = '';
+let LAST_LOAD = 0;
+const LIVE_VIEWS = ['list', 'calendar', 'scores', 'manager', 'tasks', 'pullsheet', 'jobsum'];
+
+function updLine(d) {
+  return `<div class="upd${d.stale ? ' stale' : ''}" data-saved="${d.savedAt || Date.now()}" data-cache="${d.fromCache ? 1 : 0}" data-stale="${d.stale ? 1 : 0}">${updText(d.savedAt, d.fromCache, d.stale)}</div>`;
+}
+function updText(at, cached, stale) {
+  if (stale) return 'Showing ' + fmtClockMs(Number(at)) + ' copy · refreshing…';
+  if (cached) return 'Saved copy from ' + fmtClockMs(Number(at));
+  const m = Math.floor((Date.now() - Number(at)) / 60000);
+  return m < 1 ? 'Updated just now' : m === 1 ? 'Updated 1 min ago' : m < 60 ? `Updated ${m} min ago` : 'Updated ' + fmtClockMs(Number(at));
+}
+function tickUpd() {
+  document.querySelectorAll('.upd').forEach((el) => { el.textContent = updText(el.dataset.saved, el.dataset.cache === '1', el.dataset.stale === '1'); });
+}
+/** The copy of a screen saved on this phone, shown instantly while the fresh one loads. */
+function instantCopy(key, ok) {
+  const c = read(key, null);
+  if (!c || !c.savedAt || (ok && !ok(c))) return null;
+  c.stale = true;
+  return c;
+}
+function keepScroll(quiet, fn) {
+  const y = window.scrollY;
+  fn();
+  if (quiet) window.scrollTo(0, y);
+}
+function refreshView(quiet) {
+  if (VIEW === 'calendar') return loadCalendar(quiet);
+  if (VIEW === 'scores') return loadScores(quiet);
+  if (VIEW === 'tasks') return WT_FORM ? Promise.resolve() : loadTasks(quiet);
+  if (VIEW === 'pullsheet') return PS && PS.key && !psQ().length ? openPullSheet(PS.key, true) : Promise.resolve();
+  if (VIEW === 'jobsum') return SUM && !SUM.noteEdit && !SUM.addBusy ? jsRepLoad(SUM, null, true) : Promise.resolve();
+  if (VIEW === 'manager') return loadManager(quiet);
+  if (VIEW === 'mgrlogin') return Promise.resolve();
+  return loadJobs(quiet);
+}
+function canAutoRefresh() {
+  return PIN && !document.hidden && !isOffline() && LIVE_VIEWS.indexOf(VIEW) !== -1 && !document.querySelector('.sheetwrap') && !PTR_BUSY;
+}
+
+/* A newer version of the app put live while this one is open: ask once to reopen it. */
+let APP_BUILD = '', BUILD_CHECKS = 0, BUILD_SAID = false;
+async function checkAppBuild() {
+  if (BUILD_SAID || !PIN || isOffline()) return;
+  try {
+    const b = await callT('getAppBuild', 15000, PIN);
+    if (!b) return;
+    if (!APP_BUILD) { APP_BUILD = b; return; }
+    if (b !== APP_BUILD) { BUILD_SAID = true; showUpdateBar(); }
+  } catch (e) { /* try again later */ }
+}
+function showUpdateBar() {
+  if (document.querySelector('.updbar')) return;
+  const el = document.createElement('div');
+  el.className = 'updbar';
+  el.setAttribute('role', 'status');
+  el.innerHTML = '<span>' + esc('A newer version of the app is out. Close the app and open it again to get it.') + '</span><button type="button" aria-label="Close">' + icon('x') + '</button>';
+  el.querySelector('button').onclick = () => el.remove();
+  document.body.appendChild(el);
+}
+/** Asks the server only "has anything changed?" and reloads the current screen if it has. */
+let CHECKING = false;
+async function checkForUpdates() {
+  if (PIN && (BUILD_CHECKS++ % 5 === 0)) checkAppBuild();
+  if (CHECKING || !canAutoRefresh()) return;
+  CHECKING = true;
+  try {
+    const v = await callT('getVersion', 10000, PIN);
+    if (v && SEEN_VER && v !== SEEN_VER && canAutoRefresh()) {
+      const officeEdit = String(v).split('.')[0] !== String(SEEN_VER).split('.')[0];
+      SEEN_VER = v;
+      await refreshView(true);
+      if (officeEdit) toast('Schedule updated by the office');
+    } else if (v && !SEEN_VER) {
+      SEEN_VER = v;
+    }
+  } catch (e) { /* a missed check is fine; the next one will catch up */ }
+  CHECKING = false;
+}
+
+/* ---------- Touch steadiness ----------
+   Background updates (fresh data after the saved copy, live updates) wait until the finger is off the screen and
+   scrolling has stopped, so buttons never move under a tap that's already started. */
+let TOUCH_DOWN = 0, LAST_TOUCH = 0, LAST_SCROLL = 0;
+window.addEventListener('touchstart', (e) => { TOUCH_DOWN = e.touches.length; LAST_TOUCH = Date.now(); }, { passive: true, capture: true });
+window.addEventListener('touchend', (e) => { TOUCH_DOWN = e.touches.length; LAST_TOUCH = Date.now(); }, { passive: true, capture: true });
+window.addEventListener('touchcancel', (e) => { TOUCH_DOWN = e.touches.length; LAST_TOUCH = Date.now(); }, { passive: true, capture: true });
+window.addEventListener('scroll', () => { LAST_SCROLL = Date.now(); }, { passive: true });
+function userBusy() { const t = Date.now(); return TOUCH_DOWN > 0 || t - LAST_TOUCH < 600 || t - LAST_SCROLL < 250; }
+function bgRender(fn) {
+  const v = VIEW, start = Date.now();
+  const go = () => { if (VIEW !== v) return; if (userBusy() && Date.now() - start < 8000) { setTimeout(go, 200); return; } fn(); };
+  go();
+}
+function maybeBg(q, fn) { if (q) bgRender(fn); else fn(); }
+/* iPhone: when the keyboard closes, Safari can leave the screen shifted, so taps land a little above or below the
+   buttons. Put it back as soon as nothing is being typed in (here and in the home-screen app around us). */
+const IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+document.addEventListener('focusout', () => {
+  setTimeout(() => {
+    const a = document.activeElement;
+    if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return;
+    if (IS_IOS) window.scrollTo(window.scrollX, window.scrollY);
+    pushPost({ type: 'settle' });
+  }, 80);
+});
+window.addEventListener('orientationchange', () => setTimeout(() => pushPost({ type: 'settle' }), 300));
+
+/* Pull down at the top of a screen to refresh. */
+let PTR = null;
+let PTR_BUSY = false;
+function ptrEl() {
+  let el = document.getElementById('ptr');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'ptr';
+    el.className = 'ptr';
+    el.innerHTML = icon('refresh');
+    document.body.appendChild(el);
+  }
+  return el;
+}
+window.addEventListener('touchstart', (e) => {
+  PTR = (LIVE_VIEWS.indexOf(VIEW) !== -1 && window.scrollY <= 0 && !PTR_BUSY && !document.querySelector('.sheetwrap')) ? { y: e.touches[0].clientY, d: 0 } : null;
+}, { passive: true });
+window.addEventListener('touchmove', (e) => {
+  if (!PTR) return;
+  PTR.d = Math.max(0, e.touches[0].clientY - PTR.y);
+  const d = Math.min(PTR.d, 120);
+  const el = ptrEl();
+  el.classList.add('drag');
+  el.style.opacity = String(Math.min(1, d / 80));
+  el.style.transform = `translate(-50%, ${d * 0.5 - 40}px) rotate(${d * 3}deg)`;
+}, { passive: true });
+window.addEventListener('touchend', () => {
+  if (!PTR) return;
+  const go = PTR.d > 90;
+  PTR = null;
+  const el = ptrEl();
+  el.classList.remove('drag');
+  el.style.opacity = '';
+  el.style.transform = '';
+  if (!go) return;
+  PTR_BUSY = true;
+  el.classList.add('spin');
+  Promise.resolve(refreshView(true)).finally(() => { PTR_BUSY = false; el.classList.remove('spin'); });
+});
+
+/* ---------- Jobs list ---------- */
+let VIEW = '';
+async function loadJobs(quiet) {
+  $('#refreshBtn').hidden = false;
+  const cacheKey = 'twJobs:' + OFFSET;
+  const want = OFFSET;
+  const now = quiet ? null : instantCopy(cacheKey, (c) => c.dateKey === dayKeyFor(OFFSET));
+  if (!quiet) VIEW = 'list';
+  if (now) renderJobs(now, false); else if (!quiet) { setChrome('list'); loading('Loading jobs from the schedule…', 'list'); }
+  const q = quiet || !!now;
+  try {
+    if (isOffline()) throw new Error('offline');
+    const d = await callT('getJobs', 20000, PIN, OFFSET, typeof MGR_PIN === 'string' ? MGR_PIN : '');
+    d.savedAt = Date.now();
+    if (OFFSET >= -1) save(cacheKey, d);
+    if (d.version) SEEN_VER = d.version;
+    if (VIEW !== 'list' || OFFSET !== want) { flushOutbox(); return; }
+    LAST_LOAD = Date.now();
+    maybeBg(q, () => renderJobs(d, q));
+  } catch (e) {
+    if (VIEW !== 'list' || OFFSET !== want) { flushOutbox(); return; }
+    if (q && LAST_DATA && !now) { flushOutbox(); return; }
+    if (!isNetErr(e)) { handleErr(e); return; }
+    const c = read(cacheKey, null);
+    if (c && c.dateKey === dayKeyFor(OFFSET)) { c.fromCache = true; maybeBg(q, () => renderJobs(c, q)); }
+    else showNoCache();
+  }
+  flushOutbox();
+}
+
+function showNoCache() {
+  VIEW = 'nocache';
+  setChrome('nocache');
+  app.innerHTML = `<div style="height:20px"></div><div class="card center"><div class="empty">${icon('nosignal')}</div>
+    <h3>No signal yet</h3>
+    <p class="muted">This day’s schedule isn’t saved on this phone yet. Open the app once with signal (at the warehouse is easiest) and it will save the day’s jobs so you can work without service.</p>
+    <button class="big" data-act="refresh">Try again</button></div>`;
+}
+
+function linkPhones(text) {
+  return esc(text).replace(/\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/g, (m) => `<a href="tel:${m.replace(/\D/g, '')}">${m}</a>`);
+}
+// Apps Script strips text after a double slash inside template strings, so the URL is escaped here.
+const MAPS_URL = 'https:\/\/www.google.com/maps/search/?api=1&query=';
+function mapsLink(addr) {
+  return '<a class="irow" target="_blank" href="' + MAPS_URL + encodeURIComponent(addr) + '">' + icon('pin') + '<span>' + esc(addr) + '</span></a>';
+}
+function flagsHtml(flags) {
+  return (flags || []).length ? `<div class="flags">${flags.map((f) => `<span class="flag ${f.color}">${esc(f.text)}</span>`).join('')}</div>` : '';
+}
+function docHtml(j) {
+  const d = j.dayOf || [];
+  return d.map((x) => `<div class="irow">${icon('phone')}<span>Day-of: ${linkPhones(x)}</span></div>`).join('');
+}
+function timesHtml(j) {
+  const rows = [];
+  if (j.empTime) rows.push(`<div class="irow">${icon('clock')}<span>Crew ${esc(j.empTime)}</span></div>`);
+  if (j.custArrival) rows.push(`<div class="irow">${icon('person')}<span>Customer arrives ${esc(j.custArrival)}</span></div>`);
+  (j.timing || []).forEach((t) => rows.push(`<div class="irow alert">${icon('alert')}<span>${esc(t)}</span></div>`));
+  return rows.join('');
+}
+function sparesHtml(j) {
+  if (!j.spares || !j.spares.length) return '';
+  return `<div class="irow alert">${icon('box')}<span>Spares left on site at delivery: ${j.spares.map((x) => x.n + ' × ' + esc(x.name)).join(', ')}. Bring them back with the rest.</span></div>`;
+}
+function infoRows(j, inForm) {
+  const r = timesHtml(j) + sparesHtml(j) + docHtml(j) + (j.address ? mapsLink(j.address) : '') +
+    (j.key && j.contract && !inForm ? `<button class="irow smrow" data-act="jobsum" data-key="${esc(j.key)}">${icon(j.maps ? 'map' : 'doc')}<span>Job summary${j.maps ? ' · plans' + (j.maps > 1 ? ' (' + j.maps + ')' : '') : ''}</span>${icon('chevR', 'chev')}</button>`
+      : j.maps ? `<button class="irow smrow" data-act="sitemap" data-c="${esc(j.contract)}" data-t="${esc(j.jobName)}">${icon('map')}<span>Plans &amp; info${j.maps > 1 ? ' (' + j.maps + ')' : ''}</span>${icon('chevR', 'chev')}</button>` : '');
+  return r ? `<div class="irows">${r}</div>` : '';
+}
+
+function renderJobs(d, quiet) {
+  SUM_KEY = null;
+  if (!quiet && signQ().length && !isOffline()) signFlush().then((r) => { if (r === 'sent' && VIEW === 'list') loadJobs(true); });
+  takeTruckColors(d);
+  const keepY = quiet ? window.scrollY : null;
+  VIEW = 'list';
+  d = applyOutbox(JSON.parse(JSON.stringify(d)));
+  LAST_DATA = d;
+  takeMe(d);
+  const days = [[-1, 'Yesterday'], [0, 'Today'], [1, 'Tomorrow']];
+  setChrome('list');
+  const names = d.vehicles.map((v) => v.vehicle);
+  const filter = names.indexOf(TRUCK_FILTER) !== -1 ? TRUCK_FILTER : '';
+  const shown = filter ? d.vehicles.filter((v) => v.vehicle === filter) : d.vehicles;
+  const big = OFFSET === 0 ? 'Today' : OFFSET === -1 ? 'Yesterday' : OFFSET === 1 ? 'Tomorrow' : String(d.label).split(' ')[0];
+  let html = `<div class="ltitle"><h1>${esc(big)}</h1><div class="lsub">${esc(d.label)}</div>${updLine(d)}${SIGNED ? `<div class="signedas">Signed in as <b>${esc(SIGNED)}</b> · <button class="linkbtn" data-act="signout">Not you?</button></div>` : ''}</div>`;
+  html += psAddAllBtn(d);
+  LAST_JOBS = d;
+  html += rbHomeHtml(d);
+  html += `<div class="daybar"><div class="seg">${days.map(([o, l]) => `<button class="${OFFSET === o ? 'on' : ''}" data-act="day" data-off="${o}">${l}</button>`).join('')}</div>`;
+  html += dayNavHtml();
+  if (d.vehicles.length > 1) {
+    html += `<div class="trucks"><button class="tchip${filter ? '' : ' on'}" data-act="pick" data-veh="">All trucks</button>` +
+      d.vehicles.map((v) => `<button class="tchip${filter === v.vehicle ? ' on' : ''}" data-act="pick" data-veh="${esc(v.vehicle)}"><span class="dot" style="background:${truckColor(v.vehicle)}"></span>${esc(v.vehicle)}</button>`).join('') +
+      `</div>`;
+  }
+  html += `</div>`;
+  if (d.past) html += `<div class="pastnote">${icon('clock')}<span>A past day: view only. Late reports or changes for this day go through Fix reports.</span></div>`;
+  if (!d.found || !d.vehicles.length) {
+    html += `<div style="height:12px"></div><div class="card center"><div class="empty">${icon('inbox')}</div><h3>No jobs on the schedule</h3><p class="muted">${esc(d.label)}</p></div>`;
+    app.innerHTML = html;
+    window.scrollTo(0, 0);
+    return;
+  }
+  const jobs = shown.reduce((n, v) => n + v.jobs.length, 0);
+  const done = shown.reduce((n, v) => n + v.jobs.filter((j) => j.status !== 'Pending').length, 0);
+  const sheetsOpen = shown.filter((v) => { const t = v.truck || {}; return !(t.timeIn && t.mileageIn); }).length;
+  html += `<div class="summary">
+      ${filter ? '' : `<div class="stat"><b>${shown.length}</b><span>${shown.length === 1 ? 'Truck out' : 'Trucks out'}</span></div>`}
+      <div class="stat"><b>${jobs}</b><span>${jobs === 1 ? 'Job' : 'Jobs'}${filter ? ' on this truck' : ''}</span></div>
+      ${d.canReport ? `<div class="stat"><b>${done}<span style="display:inline;font-size:15px;font-weight:600"> / ${jobs}</span></b><span>Reports done</span></div>` : ''}
+      ${d.canReport && sheetsOpen ? `<div class="stat"><b>${sheetsOpen}</b><span>Time ${sheetsOpen === 1 ? 'sheet' : 'sheets'} open</span></div>` : ''}
+    </div>`;
+  if (d.fromCache) html += `<div class="cachenote">${icon('nosignal')}<span>No signal. Showing the schedule saved on this phone at ${fmtClockMs(d.savedAt)}. Office changes since then won’t show until you have signal.</span></div>`;
+  if (OFFSET > 1) html += `<div class="viewonly"><span>Look-ahead · may still change</span><button data-act="calendar">Calendar</button></div>`;
+  else if (!d.canReport && !d.past) html += `<p class="muted" style="margin:0 2px 12px">Tomorrow’s schedule. Reports open on the day of the job.</p>`;
+  shown.forEach((v) => {
+    const vdone = v.jobs.filter((j) => j.status !== 'Pending').length;
+    const tk = v.truck || {};
+    const allDone = d.canReport && v.jobs.length > 1 && vdone === v.jobs.length && !!(tk.timeIn && tk.mileageIn);
+    const c = truckColor(v.vehicle);
+    html += `<section class="card veh" style="--vc:${c};--vtint:${hexA(c, 0.11)};--vtint-d:${hexA(c, 0.26)}" data-name="${esc(v.vehicle)}" aria-label="${esc(v.vehicle)}">
+      <div class="veh-band">
+        <div class="vicon">${icon('truck')}</div>
+        <div class="vtext">
+          <div class="vname"><h3>${esc(v.vehicle)}${truckFormerHtml(v.vehicle)}</h3>${v.team === 'Decor' ? '<span class="tag">DECOR</span>' : ''}${v.load ? loadBadge(v.load.size, true) : ''}${v.jobs.length && MGR_PIN && can('fixall') ? `<button class="vswap" data-act="vswap" data-veh="${esc(v.vehicle)}" data-date="${esc(d.dateKey)}" aria-label="Change truck for ${esc(v.vehicle)}">${icon('truck')}Change truck</button>` : ''}</div>
+          <div class="crew">${v.trailer ? `<span class="vtow">${icon('truck')}Towing ${esc(v.trailer)}${TF_OVR[v.trailer] ? ' · ' + esc(TF_OVR[v.trailer]) : ''}</span>` : ''}${crewStarts(v) || esc(v.crewText || 'No crew listed')} · ${v.jobs.length} ${v.jobs.length === 1 ? 'job' : 'jobs'}${(v.stops || []).length ? ` · ${v.stops.length} ${v.stops.length === 1 ? 'stop' : 'stops'}` : ''}</div>
+        </div>
+        ${d.canReport && v.jobs.length ? ring(vdone, v.jobs.length, c) : ''}
+      </div>
+      ${d.canReport && v.jobs.length ? dayStepper(v, d) : ''}
+      <div class="veh-body">
+        ${lcBadge(v)}
+        ${d.canReport && d.dateKey === dayKeyFor(0) && liveCan() ? liveLine(v.vehicle) : ''}
+        ${d.canReport ? truckStrip(v, d.dateKey) + pitStrip(v, d) + checkoutStrip(v, d.dateKey) : ''}
+        ${allDone ? `<details class="vehdone" data-veh="${esc(v.vehicle)}"${OPEN_DONE.has('V|' + v.vehicle) ? ' open' : ''}><summary class="donesum vd"><span class="grow">${icon('check')} All ${v.jobs.length} ${v.jobs.length === 1 ? 'job' : 'jobs'} done</span><span class="muted" style="font-size:14px">Show</span><span class="chev">${icon('chevR')}</span></summary>` : ''}
+        ${v.jobs.map((j) => jobCard(j, d.canReport)).join('')}
+        ${allDone ? '</details>' : ''}
+        ${(v.stops || []).map((s) => stopCard(s, d.canReport)).join('')}
+      </div>
+    </section>`;
+  });
+  app.innerHTML = html;
+  if (d.dateKey === dayKeyFor(0) && liveCan()) liveFetch();
+  const target = RETURN_TO && Array.from(document.querySelectorAll('.veh')).find((el) => el.dataset.name === RETURN_TO);
+  RETURN_TO = null;
+  if (keepY != null) window.scrollTo(0, keepY);
+  else if (target) target.scrollIntoView({ behavior: 'auto', block: 'start' });
+  else window.scrollTo(0, 0);
+}
+
+function clock12(hm) { const p = String(hm || '').split(':').map(Number); if (p.length < 2 || isNaN(p[0])) return hm || ''; return (p[0] % 12 || 12) + ':' + pad(p[1]) + (p[0] < 12 ? ' AM' : ' PM'); }
+/* Pause the day: a long gap between jobs (back at the warehouse until the evening pickup). Paused time isn't truck hours. */
+async function truckPause(b) {
+  const a = b.dataset.a, veh = b.dataset.veh, dk = b.dataset.date;
+  if (a === 'pause' && !(await ask('Pause the day?', 'Use this when there’s a long gap before your next job, like back at the warehouse until an evening pickup. The paused time doesn’t count toward the truck’s hours. Tap Resume day when you head out again.', 'Pause day'))) return;
+  if (isOffline()) { toast('No signal. Try again when you have signal.', true); return; }
+  const n = new Date();
+  const time = pad(n.getHours()) + ':' + pad(n.getMinutes());
+  // Instant: flip the truck's strip now, save in the background, put it back if the save fails.
+  const v0 = VIEW === 'list' && LAST_DATA && LAST_DATA.dateKey === dk && (LAST_DATA.vehicles || []).find((v) => v.vehicle === veh && v.truck);
+  const was = v0 ? { pauses: v0.truck.pauses, paused: v0.truck.paused, pausedMin: v0.truck.pausedMin } : null;
+  const redraw = () => { if (VIEW === 'list' && LAST_DATA) renderJobs(LAST_DATA, true); };
+  if (v0) {
+    const pz = (v0.truck.pauses || []).map((x) => Object.assign({}, x));
+    if (a === 'pause') pz.push({ from: time, to: '' });
+    else if (pz.length) { pz[pz.length - 1].to = time; v0.truck.pausedMin = (v0.truck.pausedMin || 0) + Math.max(0, diffMin(pz[pz.length - 1].from, time) || 0); }
+    Object.assign(v0.truck, { pauses: pz, paused: a === 'pause' });
+    redraw();
+    toast(a === 'pause' ? `Day paused at ${fmt12(time)}. Tap Resume day when you head out again.` : `Day resumed at ${fmt12(time)}.`);
+  } else { b.disabled = true; b.textContent = '…'; }
+  const failed = (msg) => {
+    if (v0) { Object.assign(v0.truck, was); redraw(); } else { b.disabled = false; b.textContent = a === 'pause' ? 'Pause day' : 'Resume day'; }
+    toast(msg, true);
+  };
+  try {
+    const r = await callT('pauseTruckDay', 20000, PIN, { dateKey: dk, vehicle: veh, action: a, time, by: SIGNED || '', clientId: 'PZ-' + Date.now().toString(36) });
+    if (!r || !r.ok) { failed((r && r.message) || 'Couldn’t save.'); return; }
+    if (!v0) toast(r.message);
+    if (LAST_DATA) (LAST_DATA.vehicles || []).forEach((v) => { if (v.vehicle === veh && v.truck) { v.truck.pauses = r.pauses; v.truck.paused = r.paused; v.truck.pausedMin = r.pausedMin; } });
+    if (VIEW === 'list' && LAST_DATA) renderJobs(LAST_DATA, true); else loadJobs();
+  } catch (e) { failed(isNetErr(e) ? 'No signal, so the pause didn’t save. Try again when you have signal.' : ((e && e.message) || 'Couldn’t save.')); }
+}
+/* ---------- Pit stops: gas, food, restroom, store. Start one when you pull in, Back on the road when you leave. ---------- */
+const PIT_TYPES = [['Gas', 'gauge'], ['Food', 'clock'], ['Restroom', 'pin'], ['Store / supplies', 'box'], ['Other', 'pencil']];
+function pitMinsNow(p) { return p.end ? (Number(p.min) || 0) : Math.max(0, sinceMin(p.start) || 0); }
+function pitStrip(v, d) {
+  const t = v.truck || {};
+  const started = !!(t.timeOut && t.mileageOut), ended = !!(t.timeIn && t.mileageIn);
+  const list = v.pits || [];
+  if (!started && !list.length) return '';
+  const long = d.pitLong || 20;
+  const open = list.filter((p) => !p.end).pop();
+  const done = list.filter((p) => p.end);
+  const total = done.reduce((n, p) => n + (Number(p.min) || 0), 0);
+  const today = d.dateKey === dayKeyFor(0);
+  const hist = done.length ? `<div class="pitlist">${done.map((p) => `<span class="${p.min > long ? 'long' : ''}">${esc(p.type)} ${esc(clock12(p.start))} · ${fmtMin(p.min)}</span>`).join('')}</div>` : '';
+  if (open) {
+    const m = pitMinsNow(open);
+    return `<div class="trow pitrow on${m > long ? ' long' : ''}"><div class="tbox">${icon('gauge')}</div>
+      <div class="ttext"><b>Pit stop · ${esc(open.type)}</b><span>Since ${esc(clock12(open.start))} · <span data-since="${esc(open.start)}">${fmtMin(m)}</span>${open.note ? ' · ' + esc(open.note) : ''}</span></div>
+      <button class="sbtn fill" data-act="pitend" data-veh="${esc(v.vehicle)}" data-date="${esc(d.dateKey)}">Back on the road</button></div>${hist}`;
+  }
+  return `<div class="trow pitrow"><div class="tbox">${icon('pin')}</div>
+    <div class="ttext"><b>Pit stops</b><span>${done.length ? `${done.length} today · ${fmtMin(total)}` : 'Gas, food, restroom or a store run'}</span></div>
+    ${started && !ended && today ? `<button class="sbtn gray" data-act="pitstart" data-veh="${esc(v.vehicle)}" data-date="${esc(d.dateKey)}">Pit stop</button>` : ''}</div>${hist}`;
+}
+function pitTruck(veh, dk) { return VIEW === 'list' && LAST_DATA && LAST_DATA.dateKey === dk ? (LAST_DATA.vehicles || []).find((v) => v.vehicle === veh) : null; }
+function pitStartSheet(b) {
+  const veh = b.dataset.veh, dk = b.dataset.date;
+  let type = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'sheetwrap';
+  const draw = () => {
+    wrap.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="Pit stop"><div class="sheetpanel pitp">
+      <h3 style="margin:0 0 2px">Pit stop · ${esc(veh)}</h3><p class="muted" style="margin:0 0 12px;font-size:14px">The clock starts now. Tap Back on the road when you leave.</p>
+      <div class="pittypes">${PIT_TYPES.map(([k, ic]) => `<button type="button" class="pitt${type === k ? ' on' : ''}" data-t="${esc(k)}">${icon(ic)}${esc(k)}</button>`).join('')}</div>
+      <label class="lbl" for="pitNote">${type === 'Other' ? 'What for?' : 'Note (optional)'}</label>
+      <input id="pitNote" type="text" maxlength="200" placeholder="${type === 'Other' ? 'What the stop is for' : 'Anything to add'}">
+      <button class="big pitgo" type="button" style="margin-top:14px"${type ? '' : ' disabled'}>Start pit stop</button></div>
+      <button class="cancel" type="button" data-x="1">Cancel</button></div>`;
+  };
+  draw();
+  const close = () => { wrap.classList.remove('show'); setTimeout(() => wrap.remove(), 300); };
+  wrap.addEventListener('click', (e) => {
+    if (e.target === wrap || e.target.closest('[data-x]')) { close(); return; }
+    const t = e.target.closest('.pitt');
+    if (t) { const note = ($('#pitNote') || {}).value || ''; type = t.dataset.t; draw(); wrap.classList.add('show'); $('#pitNote').value = note; return; }
+    if (e.target.closest('.pitgo')) {
+      const note = (($('#pitNote') || {}).value || '').trim();
+      if (!type) { toast('Pick what kind of stop.', true); return; }
+      if (type === 'Other' && !note) { toast('Say what the stop is for.', true); $('#pitNote').focus(); return; }
+      close();
+      pitSend({ action: 'start', dateKey: dk, vehicle: veh, type, note });
+    }
+  });
+  document.body.appendChild(wrap);
+  requestAnimationFrame(() => wrap.classList.add('show'));
+}
+async function pitSend(p) {
+  if (isOffline()) { toast('No signal. Try again when you have signal.', true); return; }
+  const n = new Date();
+  p.time = pad(n.getHours()) + ':' + pad(n.getMinutes());
+  p.by = SIGNED || ME || '';
+  p.clientId = 'pit' + Date.now() + Math.random().toString(36).slice(2, 6);
+  // Instant: show it on the truck now, save in the background, put it back if the save fails.
+  const v = pitTruck(p.vehicle, p.dateKey);
+  const was = v ? (v.pits || []).map((x) => Object.assign({}, x)) : null;
+  if (v) {
+    const pz = (v.pits || []).map((x) => Object.assign({}, x));
+    if (p.action === 'start') pz.push({ id: 'new', type: p.type, note: p.note || '', start: p.time, end: '', min: '' });
+    else { const o = pz.filter((x) => !x.end).pop(); if (o) { o.end = p.time; o.min = Math.max(0, diffMin(o.start, p.time) || 0); } }
+    v.pits = pz;
+    renderJobs(LAST_DATA, true);
+  }
+  try {
+    const r = await callT('pitStop', 30000, PIN, p);
+    if (!r || !r.ok) { if (v) { v.pits = was; renderJobs(LAST_DATA, true); } toast((r && r.message) || 'That didn’t save. Try again.', true); return; }
+    if (v && r.pits) { v.pits = r.pits; if (VIEW === 'list') renderJobs(LAST_DATA, true); }
+    if (r.message) toast(r.message);
+  } catch (e) {
+    if (v) { v.pits = was; renderJobs(LAST_DATA, true); }
+    if (isNetErr(e)) toast('No signal, so it didn’t save. Try again when you have signal.', true); else handleErr(e);
+  }
+}
+async function pitEnd(b) {
+  const v = pitTruck(b.dataset.veh, b.dataset.date);
+  const o = v && (v.pits || []).filter((x) => !x.end).pop();
+  if (!(await ask('Back on the road?', o ? `${o.type} stop · ${fmtMin(pitMinsNow(o))} so far.` : '', 'Back on the road'))) return;
+  pitSend({ action: 'end', dateKey: b.dataset.date, vehicle: b.dataset.veh });
+}
+/* ---------- Live truck locations (Linxup GPS), for managers ---------- */
+let LIVE = null, LIVE_T = 0, LIVE_BUSY = false;
+function liveCan() { return !!MGR_PIN && can('ops'); }
+async function liveFetch(force) {
+  if (!liveCan() || LIVE_BUSY || isOffline()) return;
+  if (!force && LIVE && Date.now() - LIVE_T < 50000) return;
+  LIVE_BUSY = true;
+  try { LIVE = await callT('getLiveTrucks', 30000, MGR_PIN); LIVE_T = Date.now(); liveRedraw(); }
+  catch (e) { /* keep the last positions */ }
+  finally { LIVE_BUSY = false; }
+}
+function liveRedraw() {
+  document.querySelectorAll('[data-live]').forEach((el) => { el.outerHTML = liveLine(el.dataset.live); });
+  const box = document.getElementById('liveBoard');
+  if (box && typeof liveBoardInner === 'function') box.innerHTML = liveBoardInner();
+}
+function liveAge(m) { return m == null ? '' : m < 1 ? 'just now' : m < 60 ? m + ' min ago' : Math.floor(m / 60) + ' hr ago'; }
+function liveDist(t) { return t.to ? `${t.toMi != null ? (t.straight ? '~' : '') + t.toMi + ' mi' : ''}${t.toMin != null ? ' · ' + t.toMin + ' min' : ''} to ${esc(t.to)}` : ''; }
+/** One line on a truck card: where the truck is and how far from its next stop. */
+function liveLine(veh) {
+  const T = LIVE && LIVE.trucks && LIVE.trucks[veh];
+  if (!liveCan() || !LIVE || !LIVE.on) return `<div data-live="${esc(veh)}" hidden></div>`;
+  if (!T) return `<div data-live="${esc(veh)}" class="liveln mute">${icon('pin')}<span>Locating…</span></div>`;
+  if (T.none) return `<div data-live="${esc(veh)}" class="liveln mute">${icon('pin')}<span>${T.why === 'unlinked' ? 'No GPS tracker linked to this truck. Link it in App settings › Connections.' : 'Linxup has no position for this truck yet.'}</span></div>`;
+  const stale = T.ageMin != null && T.ageMin > 15;
+  return `<div data-live="${esc(veh)}" class="liveln ${esc(T.state || '')}${stale ? ' stale' : ''}">${icon('pin')}<span><b>${esc(T.where || '')}</b>${T.to ? ' · ' + liveDist(T) : ''}<small>${T.ageMin != null ? 'GPS ' + liveAge(T.ageMin) : ''}${T.fromStops ? ' · parked spots only' : ''}${T.via === 'Geotab' ? ' · Geotab' : ''}</small></span><button class="sbtn gray" data-act="livemap" data-veh="${esc(veh)}">Map</button></div>`;
+}
+function liveMap(veh) {
+  const T = LIVE && LIVE.trucks && LIVE.trucks[veh];
+  if (!T || T.lat == null) return;
+  const el = mvShell(veh + ' · ' + (T.where || ''));
+  // Plain quotes on purpose: Google's page server strips anything after two slashes inside template strings.
+  const q = T.lat + ',' + T.lng;
+  const open = 'https:' + '//www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q);
+  const embed = 'https:' + '//maps.google.com/maps?q=' + encodeURIComponent(q) + '&z=15&output=embed';
+  el.querySelector('.mvopen').innerHTML = '<a href="' + esc(open) + '" target="_blank" rel="noopener">Google Maps</a>';
+  el.querySelector('.phvimg').innerHTML = '<iframe class="mvframe smframe" src="' + esc(embed) + '" title="Map" loading="lazy"></iframe>';
+}
+setInterval(() => { if (document.visibilityState === 'visible' && (VIEW === 'list' || VIEW === 'manager') && document.querySelector('[data-live],#liveBoard')) liveFetch(); }, 60000);
+/* ---------- Managers: the crew drove a different truck. Everything already sent moves with it. ---------- */
+async function vSwapSheet(b) {
+  const from = b.dataset.veh, dk = b.dataset.date;
+  let r;
+  try { r = await callT('getTruckSwapChoices', 30000, MGR_PIN, dk, from); } catch (e) { if (isNetErr(e)) toast('No signal. Try again when you have signal.', true); else handleErr(e); return; }
+  let pick = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'sheetwrap';
+  const draw = () => {
+    wrap.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="Change truck"><div class="sheetpanel pitp">
+      <h3 style="margin:0 0 2px">Change ${esc(from)} to…</h3><p class="muted" style="margin:0 0 12px;font-size:14px">For when the crew drove a different truck. All of ${esc(from)}’s jobs move, and the reports, time sheet, checkout, load checks and pit stops come with them unchanged.</p>
+      <div class="vswaplist">${(r.trucks || []).map((t) => `<button type="button" class="vsw${pick === t.name ? ' on' : ''}" data-t="${esc(t.name)}"${t.busy ? ' disabled' : ''}><span class="obsw" style="background:${esc(truckColor(t.name))}"></span>${esc(t.name)}${t.busy ? '<small>Already out that day</small>' : ''}</button>`).join('')}</div>
+      <button class="big pitgo vswapgo" type="button" style="margin-top:14px"${pick ? '' : ' disabled'}>${pick ? 'Change to ' + esc(pick) : 'Pick a truck'}</button></div>
+      <button class="cancel" type="button" data-x="1">Cancel</button></div>`;
+  };
+  draw();
+  const close = () => { wrap.classList.remove('show'); setTimeout(() => wrap.remove(), 300); };
+  wrap.addEventListener('click', async (e) => {
+    if (e.target === wrap || e.target.closest('[data-x]')) { close(); return; }
+    const t = e.target.closest('.vsw');
+    if (t && !t.disabled) { pick = t.dataset.t; draw(); wrap.classList.add('show'); return; }
+    const go = e.target.closest('.vswapgo');
+    if (go && pick) {
+      go.disabled = true; go.textContent = 'Changing…';
+      try {
+        const x = await callT('switchTruckDay', 60000, MGR_PIN, dk, from, pick);
+        toast(x.message, !x.ok);
+        if (x.ok) { close(); RETURN_TO = pick; loadJobs(true); } else { go.disabled = false; draw(); wrap.classList.add('show'); }
+      } catch (err) { go.disabled = false; draw(); wrap.classList.add('show'); if (isNetErr(err)) toast('No signal, so nothing changed. Try again.', true); else handleErr(err); }
+    }
+  });
+  document.body.appendChild(wrap);
+  requestAnimationFrame(() => wrap.classList.add('show'));
+}
+function truckStrip(v, dateKey) {
+  const t = v.truck || {};
+  const started = !!(t.timeOut && t.mileageOut);
+  const ended = !!(t.timeIn && t.mileageIn);
+  const facts = [];
+  if (t.timeOut) facts.push('Out ' + esc(t.timeOut));
+  if (t.mileageOut && !t.miles) facts.push(esc(fmtNum(t.mileageOut)) + ' mi');
+  if (t.timeIn) facts.push('In ' + esc(t.timeIn));
+  if (t.miles) facts.push(esc(t.miles) + ' mi driven');
+  if (t.fueled === 'Yes') facts.push('Fueled');
+  if (t.fueled === 'No') facts.push('Not fueled');
+  const pz = t.pauses || [];
+  const open = started && !ended && t.paused && pz.length ? pz[pz.length - 1] : null;
+  if (t.pausedMin && !open) facts.push('Paused ' + fmtMin(t.pausedMin));
+  const sub = t.queued ? 'Saved on phone · sends with signal' : open ? `Paused since ${esc(clock12(open.from))}${t.pausedMin ? ' · ' + fmtMin(t.pausedMin) + ' paused earlier' : ''}` : (facts.join(' · ') || 'Not started');
+  const btn = !started ? ['Start day', 'fill'] : !ended ? ['End day', ''] : ['Edit', 'gray'];
+  return `<div class="trow">
+    <div class="tbox">${icon('gauge')}</div>
+    <div class="ttext"><b>Time sheet${ended && !t.queued ? ` <span class="pill Completed" style="display:inline-flex;margin-left:4px">${icon('check')}Done</span>` : ''}</b><span>${sub}</span></div>
+    ${started && !ended && !t.queued ? `<button class="sbtn ${open ? 'fill' : 'gray'} tpause" data-act="truckpause" data-a="${open ? 'resume' : 'pause'}" data-veh="${esc(v.vehicle)}" data-date="${esc(dateKey)}">${open ? 'Resume day' : 'Pause day'}</button>` : ''}
+    <button class="sbtn ${btn[1]}" data-act="truck" data-veh="${esc(v.vehicle)}" data-date="${esc(dateKey)}">${btn[0]}</button>
+  </div>`;
+}
+
+/* Crew names on a truck card (start times live on each person's profile). */
+function crewStarts(v) {
+  return (v.crewNames || []).map((n) => pname(n)).join(' · ');
+}

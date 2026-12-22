@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tentwell Crew</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="description" content="Tentwell Event Rentals crew app: jobs, reports and time sheets.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Tentwell Crew">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<style>
+  :root { --bg: #000; --ink: #fff; --muted: rgba(255,255,255,.66); --line: rgba(255,255,255,.16); --card: #141414; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+    font: 16px/1.45 Montserrat, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; -webkit-font-smoothing: antialiased; }
+  body { overflow: hidden; position: fixed; inset: 0; overscroll-behavior: none; touch-action: manipulation; }
+  /* The crew app fills the screen, below the phone's status bar. */
+  #app { position: fixed; left: 0; right: 0; bottom: 0; top: env(safe-area-inset-top, 0); width: 100%; height: calc(100% - env(safe-area-inset-top, 0px)); border: 0; background: #f2f2f7; display: block; }
+  .screen { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px 16px calc(24px + env(safe-area-inset-bottom, 0px)); text-align: center; background: var(--bg); transition: opacity .35s ease; }
+  .screen.gone { opacity: 0; pointer-events: none; }
+  .brand { display: flex; flex-direction: column; align-items: center; color: var(--ink); }
+  .brand .mark { width: 92px; height: 103px; }
+  .brand .word { font-weight: 700; font-size: 17px; letter-spacing: .06em; margin-top: 10px; }
+  .brand .sub { font-weight: 600; font-size: 11px; letter-spacing: .32em; color: var(--muted); margin-top: 4px; padding-left: .32em; }
+  h1 { font-size: 21px; margin: 26px 0 8px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
+  p { margin: 0 0 10px; color: var(--muted); max-width: 340px; }
+  .spin { width: 26px; height: 26px; margin-top: 22px; border-radius: 50%; border: 3px solid var(--line); border-top-color: var(--ink); animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.4s; } .screen { transition: none; } }
+  .btn { display: block; width: 100%; max-width: 340px; min-height: 52px; margin: 8px auto 0; border: 0; border-radius: 14px; font: inherit; font-weight: 700; font-size: 17px; cursor: pointer; text-decoration: none; display: flex; align-items: center; justify-content: center; }
+  .btn { text-transform: uppercase; letter-spacing: .08em; font-size: 14px; border-radius: 4px; }
+  .btn.primary { background: var(--ink); color: #000; }
+  .btn.ghost { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1px rgba(255,255,255,.7); }
+  .steps { list-style: none; padding: 0; margin: 16px auto 6px; max-width: 340px; text-align: left; background: var(--card); border-radius: 8px; overflow: hidden; font-size: 15px; }
+  .steps li { display: flex; gap: 12px; align-items: center; padding: 13px 14px; border-bottom: 1px solid var(--line); }
+  .steps li:last-child { border-bottom: 0; }
+  .num { width: 26px; height: 26px; flex: none; border-radius: 50%; background: var(--ink); color: #000; font-weight: 700; font-size: 14px; display: flex; align-items: center; justify-content: center; }
+  .ico { display: inline-block; width: 18px; height: 18px; vertical-align: -3px; }
+  .small { font-size: 13px; color: var(--muted); margin-top: 14px; }
+  button:focus-visible, a:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<!-- Shown while the crew app loads (every launch from the home screen). -->
+<div class="screen" id="splash" hidden>
+  <div class="brand" role="img" aria-label="Tentwell Event Rentals"><svg class="mark" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 112" fill="currentColor" color="#fff">
+  <defs>
+    <mask id="cut1" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="112">
+      <rect width="100" height="112" fill="#fff"/>
+      <path fill="#000" d="M47.2 29 C45 35 37 41 32.6 47.2 L41.2 47.2 C42.8 40.4 45.4 34.6 47.2 29 Z"/>
+      <path fill="#000" d="M52.8 29 C55 35 63 41 67.4 47.2 L58.8 47.2 C57.2 40.4 54.6 34.6 52.8 29 Z"/>
+      <path fill="#000" d="M49.2 33 C47.8 38 46.4 42.6 45.6 47.2 L48.4 47.2 C48.6 42.6 48.8 38 49.2 33 Z"/>
+      <path fill="#000" d="M50.8 33 C52.2 38 53.6 42.6 54.4 47.2 L51.6 47.2 C51.4 42.6 51.2 38 50.8 33 Z"/>
+    </mask>
+  </defs>
+  <rect x="49.2" y="1.5" width="1.6" height="20" rx="0.6"/>
+  <path d="M50.4 2.2 L61 3 L58.2 6 L61 9 L50.4 9.2 Z"/>
+  <path mask="url(#cut1)" d="M50 18.5 C49 27 41 32.5 34.4 39.4 C30.4 43.4 28.4 46.4 28.2 49.6 L71.8 49.6 C71.6 46.4 69.6 43.4 65.6 39.4 C59 32.5 51 27 50 18.5 Z"/>
+  <path d="M28 49 H72 V51.4 C72 54.6 70.2 55.4 68.6 53.6 C68.8 55.8 65.6 55.8 64 53.6 C62.4 55.8 59.2 55.8 57.6 53.6 C56 55.8 52.8 55.8 51.2 53.6 C49.6 55.8 46.4 55.8 44.8 53.6 C43.2 55.8 40 55.8 38.4 53.6 C36.8 55.8 33.6 55.8 32 53.6 C30.4 55.8 29.2 55.6 28.6 53.6 C28.2 53 28 52.2 28 51.4 Z"/>
+  <path d="M26.2 56.6 C21.8 59.6 17.4 63.8 15.6 69.4 C13.4 76.6 16.2 83.6 23 86.6 C30.2 89.6 38.6 87.4 44 82 C44.2 90.2 41 97.4 35.6 102.6 L34.6 105.6 H65.4 L64.4 102.6 C59 97.4 55.8 90.2 56 82 C61.4 87.4 69.8 89.6 77 86.6 C83.8 83.6 86.6 76.6 84.4 69.4 C82.6 63.8 78.2 59.6 73.8 56.6 C72.2 57.8 69.8 57.8 68 56.4 C66.4 57.8 63.2 57.8 61.6 56.4 C60 57.8 56.8 57.8 55.2 56.4 C53.6 57.8 50.4 57.8 48.8 56.4 C47.2 57.8 44 57.8 42.4 56.4 C40.8 57.8 37.6 57.8 36 56.4 C34.4 57.8 31.2 57.8 29.6 56.4 C28.6 57.2 27.2 57.3 26.2 56.6 Z"/>
+</svg>
+<div class="word">TENTWELL EVENT RENTALS</div><div class="sub">CREW APP</div></div>
+  <div class="spin" role="status" aria-label="Loading"></div>
+</div>
+
+<!-- Shown when the link is opened in a browser: get the app on the home screen first. -->
+<div class="screen" id="install" hidden>
+  <div class="brand" role="img" aria-label="Tentwell Event Rentals crew app"><svg class="mark" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 112" fill="currentColor" color="#fff">
+  <defs>
+    <mask id="cut2" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="112">
+      <rect width="100" height="112" fill="#fff"/>
+      <path fill="#000" d="M47.2 29 C45 35 37 41 32.6 47.2 L41.2 47.2 C42.8 40.4 45.4 34.6 47.2 29 Z"/>
+      <path fill="#000" d="M52.8 29 C55 35 63 41 67.4 47.2 L58.8 47.2 C57.2 40.4 54.6 34.6 52.8 29 Z"/>
+      <path fill="#000" d="M49.2 33 C47.8 38 46.4 42.6 45.6 47.2 L48.4 47.2 C48.6 42.6 48.8 38 49.2 33 Z"/>
+      <path fill="#000" d="M50.8 33 C52.2 38 53.6 42.6 54.4 47.2 L51.6 47.2 C51.4 42.6 51.2 38 50.8 33 Z"/>
+    </mask>
+  </defs>
+  <rect x="49.2" y="1.5" width="1.6" height="20" rx="0.6"/>
+  <path d="M50.4 2.2 L61 3 L58.2 6 L61 9 L50.4 9.2 Z"/>
+  <path mask="url(#cut2)" d="M50 18.5 C49 27 41 32.5 34.4 39.4 C30.4 43.4 28.4 46.4 28.2 49.6 L71.8 49.6 C71.6 46.4 69.6 43.4 65.6 39.4 C59 32.5 51 27 50 18.5 Z"/>
+  <path d="M28 49 H72 V51.4 C72 54.6 70.2 55.4 68.6 53.6 C68.8 55.8 65.6 55.8 64 53.6 C62.4 55.8 59.2 55.8 57.6 53.6 C56 55.8 52.8 55.8 51.2 53.6 C49.6 55.8 46.4 55.8 44.8 53.6 C43.2 55.8 40 55.8 38.4 53.6 C36.8 55.8 33.6 55.8 32 53.6 C30.4 55.8 29.2 55.6 28.6 53.6 C28.2 53 28 52.2 28 51.4 Z"/>
+  <path d="M26.2 56.6 C21.8 59.6 17.4 63.8 15.6 69.4 C13.4 76.6 16.2 83.6 23 86.6 C30.2 89.6 38.6 87.4 44 82 C44.2 90.2 41 97.4 35.6 102.6 L34.6 105.6 H65.4 L64.4 102.6 C59 97.4 55.8 90.2 56 82 C61.4 87.4 69.8 89.6 77 86.6 C83.8 83.6 86.6 76.6 84.4 69.4 C82.6 63.8 78.2 59.6 73.8 56.6 C72.2 57.8 69.8 57.8 68 56.4 C66.4 57.8 63.2 57.8 61.6 56.4 C60 57.8 56.8 57.8 55.2 56.4 C53.6 57.8 50.4 57.8 48.8 56.4 C47.2 57.8 44 57.8 42.4 56.4 C40.8 57.8 37.6 57.8 36 56.4 C34.4 57.8 31.2 57.8 29.6 56.4 C28.6 57.2 27.2 57.3 26.2 56.6 Z"/>
+</svg>
+<div class="word">TENTWELL EVENT RENTALS</div><div class="sub">CREW APP</div></div>
+  <h1>Put it on your phone</h1>
+  <p>One icon on your home screen. Tap it every morning to start your day, send reports and end your day.</p>
+
+  <div id="androidWay" hidden>
+    <button class="btn primary" id="installBtn">Install Tentwell Crew</button>
+    <ol class="steps" id="androidSteps" hidden>
+      <li><span class="num">1</span><span>Tap the <b>⋮</b> menu at the top right of Chrome</span></li>
+      <li><span class="num">2</span><span>Tap <b>Add to Home screen</b> or <b>Install app</b></span></li>
+      <li><span class="num">3</span><span>Tap <b>Install</b>, then open Tentwell Crew from your home screen</span></li>
+    </ol>
+  </div>
+
+  <div id="iosWay" hidden>
+    <ol class="steps">
+      <li><span class="num">1</span><span>Tap <b>Share</b> <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></svg> at the bottom of Safari</span></li>
+      <li><span class="num">2</span><span>Scroll down and tap <b>Add to Home Screen</b></span></li>
+      <li><span class="num">3</span><span>Tap <b>Add</b>, then open Tentwell Crew from your home screen</span></li>
+    </ol>
+    <p class="small" id="notSafari" hidden>On iPhone this only works in <b>Safari</b>. Copy this link and open it in Safari.</p>
+  </div>
+
+  <div id="otherWay" hidden>
+    <p>Open this link on your phone to add Tentwell Crew to your home screen.</p>
+  </div>
+
+  <button class="btn ghost" id="openNow">Open without installing</button>
+</div>
+
+<!-- Shown when the phone has no signal at launch. -->
+<div class="screen" id="offline" hidden>
+  <div class="brand" role="img" aria-label="Tentwell Event Rentals"><svg class="mark" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 112" fill="currentColor" color="#fff">
+  <defs>
+    <mask id="cut3" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="112">
+      <rect width="100" height="112" fill="#fff"/>
+      <path fill="#000" d="M47.2 29 C45 35 37 41 32.6 47.2 L41.2 47.2 C42.8 40.4 45.4 34.6 47.2 29 Z"/>
+      <path fill="#000" d="M52.8 29 C55 35 63 41 67.4 47.2 L58.8 47.2 C57.2 40.4 54.6 34.6 52.8 29 Z"/>
+      <path fill="#000" d="M49.2 33 C47.8 38 46.4 42.6 45.6 47.2 L48.4 47.2 C48.6 42.6 48.8 38 49.2 33 Z"/>
+      <path fill="#000" d="M50.8 33 C52.2 38 53.6 42.6 54.4 47.2 L51.6 47.2 C51.4 42.6 51.2 38 50.8 33 Z"/>
+    </mask>
+  </defs>
+  <rect x="49.2" y="1.5" width="1.6" height="20" rx="0.6"/>
+  <path d="M50.4 2.2 L61 3 L58.2 6 L61 9 L50.4 9.2 Z"/>
+  <path mask="url(#cut3)" d="M50 18.5 C49 27 41 32.5 34.4 39.4 C30.4 43.4 28.4 46.4 28.2 49.6 L71.8 49.6 C71.6 46.4 69.6 43.4 65.6 39.4 C59 32.5 51 27 50 18.5 Z"/>
+  <path d="M28 49 H72 V51.4 C72 54.6 70.2 55.4 68.6 53.6 C68.8 55.8 65.6 55.8 64 53.6 C62.4 55.8 59.2 55.8 57.6 53.6 C56 55.8 52.8 55.8 51.2 53.6 C49.6 55.8 46.4 55.8 44.8 53.6 C43.2 55.8 40 55.8 38.4 53.6 C36.8 55.8 33.6 55.8 32 53.6 C30.4 55.8 29.2 55.6 28.6 53.6 C28.2 53 28 52.2 28 51.4 Z"/>
+  <path d="M26.2 56.6 C21.8 59.6 17.4 63.8 15.6 69.4 C13.4 76.6 16.2 83.6 23 86.6 C30.2 89.6 38.6 87.4 44 82 C44.2 90.2 41 97.4 35.6 102.6 L34.6 105.6 H65.4 L64.4 102.6 C59 97.4 55.8 90.2 56 82 C61.4 87.4 69.8 89.6 77 86.6 C83.8 83.6 86.6 76.6 84.4 69.4 C82.6 63.8 78.2 59.6 73.8 56.6 C72.2 57.8 69.8 57.8 68 56.4 C66.4 57.8 63.2 57.8 61.6 56.4 C60 57.8 56.8 57.8 55.2 56.4 C53.6 57.8 50.4 57.8 48.8 56.4 C47.2 57.8 44 57.8 42.4 56.4 C40.8 57.8 37.6 57.8 36 56.4 C34.4 57.8 31.2 57.8 29.6 56.4 C28.6 57.2 27.2 57.3 26.2 56.6 Z"/>
+</svg>
+<div class="word">TENTWELL EVENT RENTALS</div><div class="sub">CREW APP</div></div>
+  <h1>No signal</h1>
+  <p>Tentwell Crew needs a connection to open. Anything you already saved on this phone is still there.</p>
+  <button class="btn primary" id="retry">Try again</button>
+</div>
+
+<div id="pushAsk" style="display:none;position:fixed;left:12px;right:12px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:50;background:#111;color:#fff;border-radius:16px;padding:14px 16px;box-shadow:0 10px 30px rgba(0,0,0,.35);font:15px/1.35 -apple-system,system-ui,sans-serif;gap:12px;align-items:center">
+  <span style="flex:1">Allow Tentwell Crew to send you notifications?</span>
+  <button id="pushNo" style="background:none;border:0;color:#bbb;font:inherit;padding:8px">Not now</button>
+  <button id="pushYes" style="background:#fff;color:#111;border:0;border-radius:10px;font:inherit;font-weight:700;padding:8px 14px">Allow</button>
+</div>
+
+<iframe id="app" title="Tentwell Crew" hidden allow="camera; microphone; geolocation; clipboard-write; fullscreen"></iframe>
+
+<script>
+/* The live crew app (Google Apps Script web app). Same link the crew already use. */
+var APP_URL = 'https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec';
+
+var $ = function (id) { return document.getElementById(id); };
+var ua = navigator.userAgent;
+var isIOS = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+var isAndroid = /Android/.test(ua);
+var standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+var installEvent = null;
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () {}); });
+}
+
+function show(id) { ['splash', 'install', 'offline'].forEach(function (s) { $(s).hidden = s !== id; $(s).classList.remove('gone'); }); }
+
+function openApp() {
+  if (!navigator.onLine) { show('offline'); return; }
+  show('splash');
+  var f = $('app');
+  f.hidden = false;
+  var done = false;
+  var reveal = function () { if (done) return; done = true; setTimeout(function () { $('splash').classList.add('gone'); }, 600); };
+  f.addEventListener('load', reveal, { once: true });
+  setTimeout(reveal, 12000); // never leave the logo up forever on a slow connection
+  if (!f.src) f.src = APP_URL;
+}
+
+function showInstall() {
+  show('install');
+  if (isIOS) {
+    $('iosWay').hidden = false;
+    // Other iPhone browsers (Chrome, Gmail's viewer) can't add web apps to the home screen.
+    $('notSafari').hidden = !/CriOS|FxiOS|EdgiOS|GSA|FBAN|Instagram/.test(ua);
+  } else if (isAndroid) {
+    $('androidWay').hidden = false;
+    $('installBtn').hidden = !installEvent;
+    $('androidSteps').hidden = !!installEvent;
+  } else {
+    $('otherWay').hidden = false;
+  }
+}
+
+window.addEventListener('beforeinstallprompt', function (e) {
+  e.preventDefault();
+  installEvent = e;
+  if (!$('install').hidden) { $('installBtn').hidden = false; $('androidSteps').hidden = true; }
+});
+window.addEventListener('appinstalled', function () { installEvent = null; openApp(); });
+$('installBtn').addEventListener('click', function () {
+  if (!installEvent) return;
+  installEvent.prompt();
+  installEvent.userChoice.then(function (c) { if (c.outcome !== 'accepted') { $('installBtn').hidden = true; $('androidSteps').hidden = false; } installEvent = null; });
+});
+$('openNow').addEventListener('click', function () { try { localStorage.setItem('twOpenInBrowser', '1'); } catch (e) {} openApp(); });
+$('retry').addEventListener('click', function () { if (navigator.onLine) openApp(); });
+window.addEventListener('online', function () { if (!$('offline').hidden) openApp(); });
+
+/* ---------- Push notifications (OneSignal) ----------
+   The crew app (inside the frame) sends: hello, on (turn on for this person), user (who is signed in), logout.
+   This page answers with "host" so the app's Settings can show the state. The phone is linked to the person's
+   Account ID, so a shared phone only gets pushes for whoever is signed in. */
+var BASE = location.pathname.replace(/[^\/]*$/, '');
+var osReady = null, appSrc = null;
+function pushSupported() { return 'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window; }
+function permNow() { return pushSupported() ? Notification.permission : 'unsupported'; }
+function savedUser() { try { return JSON.parse(localStorage.getItem('twPushUser') || 'null'); } catch (e) { return null; } }
+function saveUser(d) { try { localStorage.setItem('twPushUser', JSON.stringify({ app: d.app, id: String(d.id) })); } catch (e) {} }
+function osLoad(app) {
+  if (osReady) return osReady;
+  osReady = new Promise(function (res) {
+    window.OneSignalDeferred = window.OneSignalDeferred || [];
+    var s = document.createElement('script');
+    s.src = 'https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js';
+    s.defer = true;
+    s.onerror = function () { res(null); };
+    document.head.appendChild(s);
+    window.OneSignalDeferred.push(function (OneSignal) {
+      OneSignal.init({ appId: app, serviceWorkerPath: BASE.slice(1) + 'sw.js', serviceWorkerParam: { scope: BASE }, notifyButton: { enable: false }, promptOptions: { autoPrompt: false } })
+        .then(function () { res(OneSignal); }).catch(function () { res(null); });
+    });
+  });
+  return osReady;
+}
+function host(extra) {
+  var u = savedUser();
+  var m = { ace: 1, type: 'host', supported: pushSupported(), perm: permNow(), ios: isIOS, standalone: standalone, on: !!(u && permNow() === 'granted') };
+  for (var k in (extra || {})) m[k] = extra[k];
+  try { if (appSrc) appSrc.postMessage(m, '*'); } catch (e) {}
+}
+function linkUser(d, optIn) {
+  return osLoad(d.app).then(function (OS) {
+    if (!OS) { host({ on: false, msg: 'Notifications couldn’t start. Check your signal and try again.' }); return; }
+    return OS.login(String(d.id)).then(function () { return optIn ? OS.User.PushSubscription.optIn() : null; })
+      .then(function () { host(optIn ? { on: true, msg: 'Notifications are on for this phone.' } : {}); })
+      .catch(function () { host({ on: false, msg: 'Notifications couldn’t start. Try again.' }); });
+  });
+}
+function askPermission(d) {
+  if (!pushSupported()) { host({ msg: isIOS && !standalone ? 'On iPhone, open Tentwell Crew from its home-screen icon to turn on notifications.' : 'This phone can’t get notifications.' }); return; }
+  if (Notification.permission === 'granted') { saveUser(d); linkUser(d, true); return; }
+  if (Notification.permission === 'denied') { host({ msg: 'Notifications are blocked for Tentwell Crew. Turn them on in the phone’s settings.' }); return; }
+  var done = function (p) {
+    $('pushAsk').style.display = 'none';
+    if (p === 'granted') { saveUser(d); linkUser(d, true); } else host({ msg: p === 'denied' ? 'Notifications are blocked. You can turn them on in the phone’s settings.' : '' });
+  };
+  // The tap in the app usually counts; if the phone wants a tap on this page, show our own Allow button.
+  try {
+    Notification.requestPermission().then(function (p) { if (p === 'default') showAsk(d, done); else done(p); }).catch(function () { showAsk(d, done); });
+  } catch (e) { showAsk(d, done); }
+}
+function showAsk(d, done) {
+  $('pushAsk').style.display = 'flex';
+  $('pushYes').onclick = function () { Notification.requestPermission().then(done).catch(function () { done('default'); }); };
+  $('pushNo').onclick = function () { $('pushAsk').style.display = 'none'; host(); };
+}
+/* True when a message comes from the app page loaded in our own frame (not some other page). */
+function fromOurFrame(src) {
+  var f = $('app'), w = src;
+  try {
+    for (var i = 0; i < 5 && w; i++) {
+      if (w === f.contentWindow) return true;
+      if (w === window || w === w.parent) return false;
+      w = w.parent;
+    }
+  } catch (x) {}
+  return false;
+}
+/* iPhone: after the keyboard closes, Safari can leave this page scrolled a little, which shifts the app so taps land
+   above or below the buttons. Whenever the keyboard is closed, put the page back where it belongs. */
+function settle() {
+  var vv = window.visualViewport;
+  if (vv && vv.height < window.innerHeight * 0.8) return; // keyboard still open
+  if (window.scrollX || window.scrollY || document.documentElement.scrollTop || document.body.scrollTop) {
+    window.scrollTo(0, 0); document.documentElement.scrollTop = 0; document.body.scrollTop = 0;
+  }
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', function () { setTimeout(settle, 60); setTimeout(settle, 400); });
+}
+window.addEventListener('scroll', function () { setTimeout(settle, 120); }, { passive: true });
+window.addEventListener('orientationchange', function () { setTimeout(settle, 350); });
+window.addEventListener('message', function (e) {
+  var d = e.data, h = '';
+  try { h = new URL(e.origin).hostname; } catch (x) { return; }
+  if (!d || d.ace !== 1 || !/\.googleusercontent\.com$/.test(h)) return;
+  appSrc = e.source;
+  if (d.type === 'keepReq' || d.type === 'keep') {
+    // "Keep me signed in": the sign-in is kept here too, because the page inside can lose its own storage when Google
+    // moves it to a new address after an update. Only the Tentwell page inside our own frame can read or change it.
+    if (!fromOurFrame(e.source)) return;
+    if (d.type === 'keep') {
+      try { if (d.tok && /^A\./.test(String(d.tok))) localStorage.setItem('twKeepSignIn', JSON.stringify({ tok: String(d.tok), name: String(d.name || ''), role: String(d.role || '') })); else localStorage.removeItem('twKeepSignIn'); } catch (x) {}
+    } else {
+      var k = null;
+      try { k = JSON.parse(localStorage.getItem('twKeepSignIn') || 'null'); } catch (x) {}
+      try { e.source.postMessage({ ace: 1, type: 'keep', tok: (k && k.tok) || '', name: (k && k.name) || '', role: (k && k.role) || '' }, e.origin); } catch (x) {}
+    }
+    return;
+  }
+  if (d.type === 'settle') { settle(); return; }
+  if (d.type === 'hello') host();
+  else if (d.type === 'on' && d.app && d.id) askPermission(d);
+  else if (d.type === 'user' && d.app && d.id) {
+    var u = savedUser();
+    saveUser(d);
+    if (permNow() === 'granted' && (!u || u.id !== String(d.id) || !osReady)) linkUser(d, false); else host();
+  } else if (d.type === 'reload') {
+    // The app was updated: load the newest version into the frame (a fresh address skips any cached copy).
+    var f = $('app');
+    if (f && f.src) { var src = f.src.replace(/([?&])r=\d+&?/, '$1').replace(/[?&]$/, ''); f.src = src + (src.indexOf('?') === -1 ? '?' : '&') + 'r=' + Date.now(); }
+  } else if (d.type === 'logout') {
+    try { localStorage.removeItem('twPushUser'); localStorage.removeItem('twKeepSignIn'); } catch (x) {}
+    if (osReady) osReady.then(function (OS) { if (OS) OS.logout(); });
+    host();
+  }
+});
+// Already turned on: link this phone again on every launch (keeps the subscription fresh).
+(function () { var u = savedUser(); if (u && pushSupported() && Notification.permission === 'granted') linkUser(u, false); })();
+
+// From the home screen: straight into the app. In a browser: offer to install, unless they chose to skip it.
+var skip = false;
+try { skip = localStorage.getItem('twOpenInBrowser') === '1'; } catch (e) {}
+if (standalone || skip || /[?&]open=1/.test(location.search)) openApp(); else showInstall();
+</script>
+</body>
+</html>

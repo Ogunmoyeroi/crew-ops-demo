@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="robots" content="noindex">
+<title>Warehouse Board · Tentwell Event Rentals</title>
+<link rel="icon" href="favicon-32.png">
+<style>
+  :root { --bg: #000; --card: #121214; --card2: #1c1c1f; --ink: #f5f5f7; --ink2: #c9c9ce; --muted: #8e8e95; --line: #2a2a2e;
+    --late: #ff5a4f; --late-soft: rgba(255,90,79,.16); --soon: #ffb340; --soon-soft: rgba(255,179,64,.16); --ok: #5dd47a; --ok-soft: rgba(93,212,122,.14); }
+  * { box-sizing: border-box; }
+  html { font-size: clamp(13px, 0.92vw, 24px); }
+  body { margin: 0; height: 100vh; overflow: hidden; background: var(--bg); color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; -webkit-font-smoothing: antialiased; }
+  body.idle { cursor: none; }
+  header { flex: none; display: flex; align-items: center; gap: 1.2rem; padding: 1.1rem 1.8rem; border-bottom: 1px solid var(--line); }
+  .mark { width: 2.4rem; height: 2.7rem; }
+  .brand { display: grid; line-height: 1.1; }
+  .brand b { font-size: 1.9rem; letter-spacing: -.02em; }
+  .brand span { color: var(--muted); font-size: 1rem; }
+  .counts { display: flex; gap: .7rem; margin-left: 1.5rem; flex-wrap: wrap; }
+  .count { display: flex; align-items: baseline; gap: .45rem; padding: .45rem .9rem; border-radius: 999px; background: var(--card2); color: var(--ink2); font-size: 1.05rem; font-weight: 600; }
+  .count b { font-size: 1.45rem; color: var(--ink); }
+  .count.late { background: var(--late-soft); color: var(--late); } .count.late b { color: var(--late); }
+  .right { margin-left: auto; text-align: right; display: grid; gap: .2rem; }
+  .clock { font-size: 2.6rem; font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; line-height: 1; }
+  .status { display: flex; align-items: center; justify-content: flex-end; gap: .45rem; color: var(--muted); font-size: .95rem; }
+  .dot { width: .6rem; height: .6rem; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 0 rgba(93,212,122,.6); animation: pulse 2.4s infinite; }
+  .status.off .dot { background: var(--soon); animation: none; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(93,212,122,.55); } 70% { box-shadow: 0 0 0 .6rem rgba(93,212,122,0); } 100% { box-shadow: 0 0 0 0 rgba(93,212,122,0); } }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 1.2rem; padding: 1.2rem 1.8rem 1.4rem; }
+  .col { min-height: 0; display: flex; flex-direction: column; background: #0a0a0b; border: 1px solid var(--line); border-radius: 1.1rem; overflow: hidden; }
+  .colh { flex: none; display: flex; align-items: baseline; justify-content: space-between; padding: 1rem 1.2rem .8rem; border-bottom: 1px solid var(--line); }
+  .colh h2 { margin: 0; font-size: 1.45rem; letter-spacing: -.01em; }
+  .colh span { color: var(--muted); font-size: 1.1rem; font-weight: 600; }
+  .body { flex: 1; min-height: 0; overflow: hidden; padding: .9rem; display: flex; flex-direction: column; gap: .8rem; scrollbar-width: none; }
+  .body::-webkit-scrollbar { display: none; }
+  .sub-h { margin: .6rem .2rem 0; color: var(--muted); font-size: 1rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
+  .card { flex: none; background: var(--card); border-radius: .9rem; padding: 1rem 1.1rem; border-left: .35rem solid var(--line); }
+  .card.late { border-left-color: var(--late); } .card.soon { border-left-color: var(--soon); } .card.doing { border-left-color: var(--ink); } .card.urgent { border-left-color: var(--late); }
+  .card.fresh { animation: fresh 2.5s ease-out; }
+  @keyframes fresh { 0% { background: #2b2b30; } 100% { background: var(--card); } }
+  .top { display: flex; align-items: flex-start; justify-content: space-between; gap: .8rem; }
+  .title { font-size: 1.4rem; font-weight: 700; line-height: 1.2; letter-spacing: -.01em; }
+  .pill { flex: none; font-size: .9rem; font-weight: 800; padding: .2rem .65rem; border-radius: .5rem; background: var(--card2); color: var(--ink2); text-transform: uppercase; letter-spacing: .03em; }
+  .pill.late { background: var(--late-soft); color: var(--late); } .pill.soon { background: var(--soon-soft); color: var(--soon); }
+  .pill.doing { background: #f5f5f7; color: #000; } .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .meta { margin-top: .4rem; color: var(--muted); font-size: 1.05rem; display: flex; flex-wrap: wrap; gap: .3rem .8rem; align-items: center; }
+  .meta b { color: var(--ink2); font-weight: 600; }
+  .meta .late { color: var(--late); font-weight: 700; } .meta .soon { color: var(--soon); font-weight: 700; }
+  .tag { padding: .1rem .55rem; border-radius: .45rem; border: 1px solid #3a3a3f; color: var(--ink2); font-size: .92rem; font-weight: 700; }
+  .det { margin: .45rem 0 0; color: var(--ink2); font-size: 1.1rem; line-height: 1.35; }
+  ul { margin: .55rem 0 0; padding-left: 1.2rem; color: var(--ink2); font-size: 1.08rem; line-height: 1.4; }
+  li.s { margin-left: 1.1rem; list-style: circle; color: var(--muted); }
+  li.more { list-style: none; margin-left: -1.2rem; color: var(--muted); font-weight: 600; }
+  .who { margin-top: .5rem; font-size: 1.1rem; font-weight: 700; color: var(--ink); }
+  .who.for { color: var(--ink2); font-weight: 600; }
+  .done { display: flex; gap: .6rem; align-items: baseline; padding: .55rem .8rem; border-radius: .7rem; background: #0f1a12; color: var(--ink2); font-size: 1.05rem; }
+  .done .ck { color: var(--ok); font-weight: 800; }
+  .done s { color: var(--muted); text-decoration-color: rgba(255,255,255,.25); }
+  .done em { margin-left: auto; font-style: normal; color: var(--muted); white-space: nowrap; }
+  .empty { margin: auto; text-align: center; color: var(--muted); font-size: 1.3rem; padding: 2rem; }
+  .msg { margin: auto; max-width: 40rem; text-align: center; padding: 2rem; }
+  .msg h1 { font-size: 2.2rem; margin: 0 0 .6rem; } .msg p { color: var(--ink2); font-size: 1.2rem; line-height: 1.5; }
+  #fs { position: fixed; right: 1rem; bottom: 1rem; padding: .6rem 1rem; border-radius: 999px; border: 1px solid var(--line); background: var(--card2); color: var(--ink2); font: inherit; font-size: .95rem; cursor: pointer; transition: opacity .4s; }
+  body.idle #fs, body.full #fs { opacity: 0; pointer-events: none; }
+  @media (max-width: 1000px) {
+    html { font-size: 14px; } body { height: auto; overflow: auto; }
+    header { flex-wrap: wrap; } .counts { margin-left: 0; order: 3; width: 100%; } main { grid-template-columns: 1fr; } .body { overflow: visible; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <img class="mark" src="tw-mark.svg" alt="">
+  <div class="brand"><b>Warehouse Board</b><span id="date"></span></div>
+  <div class="counts" id="counts"></div>
+  <div class="right"><div class="clock" id="clock"></div><div class="status" id="status"><span class="dot"></span><span id="stxt">Connecting…</span></div></div>
+</header>
+<main id="main"></main>
+<button id="fs" type="button">Full screen</button>
+<script>
+'use strict';
+const API = 'https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec';
+const POLL_MS = 15000, FULL_MS = 10 * 60 * 1000;
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } } };
+
+// The link's secret key comes after #k= ; it is kept on this screen so a reload or power cut doesn't lose it.
+let KEY = (location.hash.match(/k=([A-Za-z0-9]+)/) || [])[1] || '';
+if (KEY) { store.set('twBoardKey', KEY); history.replaceState(null, '', location.pathname); } else KEY = store.get('twBoardKey') || '';
+
+let DATA = null, LAST_OK = 0, SEEN = new Set(), FIRST = true;
+try { DATA = JSON.parse(store.get('twBoardData') || 'null'); } catch (e) { DATA = null; }
+
+async function call(fn, ...args) {
+  const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn, args }), cache: 'no-store', redirect: 'follow' });
+  const j = await r.json();
+  if (!j.ok) { const e = new Error(j.error || 'Error'); e.server = true; throw e; }
+  return j.v;
+}
+function todayKey() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function plusDays(k, n) { const d = new Date(k + 'T12:00:00'); d.setDate(d.getDate() + n); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+
+function prepState(p, today) {
+  if (p.check) return { cls: 'ok', label: 'Checked' };
+  if (p.fin && p.fin < today && !p.prep) return { cls: 'late', label: 'Late' };
+  if (p.prep) return { cls: 'doing', label: 'Prepping' };
+  if (p.fin && p.fin <= plusDays(today, 1)) return { cls: 'soon', label: p.fin === today ? 'Today' : 'Tomorrow' };
+  return { cls: '', label: 'Not started' };
+}
+function dayWord(k, today) { return k === today ? 'Today' : k === plusDays(today, 1) ? 'Tomorrow' : k === plusDays(today, -1) ? 'Yesterday' : ''; }
+function prepCard(p, today) {
+  const s = prepState(p, today);
+  const items = p.items || [];
+  const shown = items.slice(0, 7), more = items.length - shown.length + (p.more || 0);
+  const fw = p.fin ? dayWord(p.fin, today) : '', dw = p.del ? dayWord(p.del, today) : '';
+  const fcls = s.cls === 'late' ? 'late' : s.cls === 'soon' ? 'soon' : '';
+  const id = 'p:' + p.key + ':' + p.prep + p.check;
+  return `<div class="card ${s.cls}${!FIRST && !SEEN.has(id) ? ' fresh' : ''}" data-id="${esc(id)}">
+    <div class="top"><div class="title">${esc(p.title || p.job)}</div><span class="pill ${s.cls}">${esc(s.label)}</span></div>
+    <div class="meta">${p.cat ? `<span class="tag">${esc(p.cat)}</span>` : ''}${p.finLabel ? `<span class="${fcls}">Prep by <b>${esc(fw || p.finLabel)}</b></span>` : ''}${p.delLabel ? `<span>Goes out <b>${esc(dw || p.delLabel)}</b></span>` : ''}</div>
+    ${shown.length ? `<ul>${shown.map((x) => `<li${x.sub ? ' class="s"' : ''}>${esc(x.t)}</li>`).join('')}${more > 0 ? `<li class="more">+ ${more} more</li>` : ''}</ul>` : ''}</div>`;
+}
+function taskCard(t, today) {
+  const late = t.due && t.due < today;
+  const dw = t.due ? dayWord(t.due, today) : '';
+  const cls = t.status === 'Doing' ? 'doing' : t.urgent ? 'urgent' : late ? 'late' : t.due === today ? 'soon' : '';
+  const pill = t.urgent ? '<span class="pill late">Urgent</span>' : late ? '<span class="pill late">Late</span>' : '';
+  const who = t.status === 'Doing' ? `<div class="who">${esc(t.takenBy || t.assigned || 'Someone')} has it</div>` : t.assigned ? `<div class="who for">For ${esc(t.assigned)}</div>` : '';
+  const id = 't:' + t.id + ':' + t.status;
+  return `<div class="card ${cls}${!FIRST && !SEEN.has(id) ? ' fresh' : ''}" data-id="${esc(id)}">
+    <div class="top"><div class="title">${esc(t.task)}</div>${pill}</div>
+    ${t.details ? `<p class="det">${esc(t.details)}</p>` : ''}
+    <div class="meta">${t.area ? `<span class="tag">${esc(t.area)}</span>` : ''}${t.dueLabel ? `<span class="${late ? 'late' : t.due === today ? 'soon' : ''}">Due <b>${esc(dw || t.dueLabel)}</b></span>` : ''}</div>${who}</div>`;
+}
+function col(title, count, inner, emptyText) {
+  return `<section class="col"><div class="colh"><h2>${title}</h2><span>${count}</span></div><div class="body">${inner || `<div class="empty">${emptyText}</div>`}</div></section>`;
+}
+function render() {
+  if (!DATA) return;
+  const today = todayKey();
+  const tasks = DATA.tasks || [], prep = (DATA.prep || []).filter((p) => !p.check);
+  const open = tasks.filter((t) => t.status === 'Open'), doing = tasks.filter((t) => t.status === 'Doing'), done = tasks.filter((t) => t.status === 'Done');
+  const rank = (t) => (t.urgent ? 0 : 1) * 2 + (t.due && t.due < today ? 0 : 1);
+  open.sort((a, b) => rank(a) - rank(b) || String(a.due || '9').localeCompare(String(b.due || '9')));
+  const lateN = prep.filter((p) => prepState(p, today).cls === 'late').length + open.filter((t) => t.due && t.due < today).length;
+  $('#counts').innerHTML = (lateN ? `<div class="count late"><b>${lateN}</b> late</div>` : '') +
+    `<div class="count"><b>${prep.length}</b> jobs to prep</div><div class="count"><b>${open.length}</b> tasks open</div><div class="count"><b>${doing.length}</b> in progress</div>`;
+  const doneHtml = done.length ? `<div class="sub-h">Done today · ${done.length}</div>` + done.map((t) => `<div class="done"><span class="ck">✓</span><s>${esc(t.task)}</s><em>${esc(t.doneBy || '')}</em></div>`).join('') : '';
+  $('#main').innerHTML =
+    col('Prep jobs', prep.length, prep.map((p) => prepCard(p, today)).join('') + (DATA.prepErr ? `<div class="empty">${esc(DATA.prepErr)}</div>` : ''), 'No jobs waiting on prep') +
+    col('To do', open.length, open.map((t) => taskCard(t, today)).join(''), 'No open tasks. Nice work.') +
+    col('In progress', doing.length, (doing.map((t) => taskCard(t, today)).join('') || (done.length ? '<div class="empty">Nobody on a task right now</div>' : '')) + doneHtml, 'Nobody on a task right now');
+  SEEN = new Set([...document.querySelectorAll('[data-id]')].map((e) => e.dataset.id));
+  FIRST = false;
+  startScroll();
+}
+function message(title, text) { $('#counts').innerHTML = ''; $('#main').innerHTML = `<div class="msg" style="grid-column:1/-1"><h1>${esc(title)}</h1><p>${esc(text)}</p></div>`; }
+function setStatus(ok, text) { $('#status').classList.toggle('off', !ok); $('#stxt').textContent = text; }
+
+async function load() {
+  try {
+    const d = await call('getShopBoard', KEY);
+    DATA = d; LAST_OK = Date.now();
+    store.set('twBoardData', JSON.stringify(d));
+    render();
+    setStatus(true, 'Live · updated ' + d.at);
+  } catch (e) { fail(e); }
+}
+function fail(e) {
+  if (e && e.server && /BOARD/.test(e.message)) { DATA = null; store.set('twBoardData', 'null'); message('This TV link was turned off', 'A manager made a new Shop TV link. Open the new link from the Tentwell Crew app: Warehouse tasks → Shop TV screen.'); setStatus(false, 'Link turned off'); return; }
+  setStatus(false, DATA ? 'Reconnecting… showing the last update' : 'Reconnecting…');
+}
+let busy = false, lastFull = 0;
+async function poll() {
+  if (busy || !KEY) return;
+  busy = true;
+  try {
+    if (Date.now() - lastFull > FULL_MS || !DATA) { lastFull = Date.now(); await load(); }
+    else {
+      const v = await call('shopBoardVer', KEY);
+      if (v !== DATA.v) await load(); else setStatus(true, 'Live · checked ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
+    }
+  } catch (e) { fail(e); }
+  busy = false;
+}
+
+/* Long columns scroll by themselves: pause at the top, glide down, pause, back to the top. */
+let SCROLLERS = [];
+function startScroll() {
+  SCROLLERS = [...document.querySelectorAll('.body')].map((el) => ({ el, phase: 'wait', until: performance.now() + 6000, y: 0 }));
+}
+function scrollLoop(now) {
+  if (window.innerWidth > 1000) SCROLLERS.forEach((s) => {
+    const max = s.el.scrollHeight - s.el.clientHeight;
+    if (max <= 4) { s.el.scrollTop = 0; return; }
+    if (s.phase === 'wait') { if (now >= s.until) s.phase = 'down'; return; }
+    if (s.phase === 'down') { s.y += 0.5; s.el.scrollTop = s.y; if (s.y >= max) { s.phase = 'bottom'; s.until = now + 5000; } return; }
+    if (s.phase === 'bottom' && now >= s.until) { s.y = 0; s.el.scrollTo({ top: 0, behavior: 'smooth' }); s.phase = 'wait'; s.until = now + 6000; }
+  });
+  requestAnimationFrame(scrollLoop);
+}
+
+let lastDay = todayKey();
+function tick() {
+  const d = new Date();
+  $('#clock').textContent = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  $('#date').textContent = d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
+  if (todayKey() !== lastDay) { lastDay = todayKey(); lastFull = 0; poll(); }
+  if (LAST_OK && Date.now() - LAST_OK > 3 * 60 * 1000 && DATA) setStatus(false, 'Reconnecting… last update ' + DATA.at);
+}
+
+/* Keep the screen awake, offer full screen, hide the mouse when it isn't moving. */
+let wake = null;
+async function keepAwake() { try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wake = await navigator.wakeLock.request('screen'); } catch (e) { /* not supported */ } }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { keepAwake(); poll(); } });
+$('#fs').addEventListener('click', () => { const el = document.documentElement; (el.requestFullscreen || el.webkitRequestFullscreen || (() => {})).call(el); });
+document.addEventListener('fullscreenchange', () => document.body.classList.toggle('full', !!document.fullscreenElement));
+let idleT = 0;
+function wakeMouse() { document.body.classList.remove('idle'); clearTimeout(idleT); idleT = setTimeout(() => document.body.classList.add('idle'), 3000); }
+document.addEventListener('mousemove', wakeMouse); wakeMouse();
+
+tick(); setInterval(tick, 1000);
+if (!KEY) { message('Open this from the Tentwell Crew app', 'In the app, go to Warehouse tasks → Shop TV screen, then open that link on this TV. The screen remembers it after that.'); setStatus(false, 'No link'); }
+else { if (DATA) { render(); setStatus(false, 'Loading the latest…'); } poll(); setInterval(poll, POLL_MS); keepAwake(); }
+requestAnimationFrame(scrollLoop);
+</script>
+</body>
+</html>

@@ -1,0 +1,569 @@
+/* ---------- Truck time sheet ---------- */
+function milesNum(v) {
+  const s = String(v == null ? '' : v).replace(/[^0-9.]/g, '');
+  return s ? Number(s) : null;
+}
+function fmtNum(n) { return Number(n).toLocaleString('en-US'); }
+
+function truckFromCache(dateKey, vehicle) {
+  const d = LAST_DATA;
+  const v = d && d.dateKey === dateKey && d.vehicles.find((x) => x.vehicle === vehicle);
+  if (!v) return null;
+  const t = v.truck || {};
+  const crew = v.crewNames || [];
+  return {
+    key: 'TRUCK|' + dateKey + '|' + vehicle, dateKey, dayLabel: d.label, vehicle, crewText: v.crewText, team: v.team,
+    crewNames: crew, otherNames: (d.names || []).filter((n) => crew.indexOf(n) === -1),
+    log: { driver: t.driver, timeOut24: t.timeOut24, mileageOut: t.mileageOut, timeIn24: t.timeIn24, mileageIn: t.mileageIn, notes: t.notes,
+      fueled: t.fueled, noFuelReason: t.noFuelReason, hasFuelPhoto: t.hasFuelPhoto, hasBackPhoto: t.hasBackPhoto, uniform: t.uniform },
+    last: null, stamps: {}, offline: true,
+  };
+}
+
+async function openTruck(dateKey, vehicle) {
+  setChrome('truck', 'Time sheet');
+  loading('Opening time sheet…', 'form');
+  try {
+    if (isOffline()) throw new Error('offline');
+    renderTruckForm(await callT('getTruckDay', 15000, PIN, dateKey, vehicle));
+  } catch (e) {
+    if (!isNetErr(e)) { handleErr(e); return; }
+    const d = truckFromCache(dateKey, vehicle);
+    if (d) renderTruckForm(d); else showNoCache();
+  }
+}
+
+function renderTruckForm(d) {
+  TRUCK = d;
+  VIEW = 'truck';
+  setChrome('truck', 'Time sheet');
+  JOB = { key: d.key, stamps: d.stamps || {}, phone: phoneStampsFor(d.key), job: { jobName: d.vehicle } };
+  PHOTOS = { odoOut: [], odoIn: [], fuel: [], truckBack: [] };
+  const l = Object.assign({}, d.log || {});
+  const pend = pendingTruckPhotos(d.dateKey, d.vehicle);
+  if (pend.fuel) l.hasFuelPhoto = true;
+  if (pend.truckBack) l.hasBackPhoto = true;
+  d.log = l;
+  const names = d.crewNames.concat(d.otherNames);
+  if (l.driver && names.indexOf(l.driver) === -1) names.unshift(l.driver);
+  const tc = truckColor(d.vehicle);
+  app.innerHTML = `
+    <div style="height:16px"></div>
+    <section class="card veh" style="--vc:${tc};--vtint:${hexA(tc, 0.11)};--vtint-d:${hexA(tc, 0.26)};margin-bottom:16px">
+      <div class="veh-band"><div class="vicon">${icon('truck')}</div>
+        <div class="vtext"><div class="vname"><h3>${esc(d.vehicle)}</h3></div>
+          <div class="crew">${esc(d.dayLabel)} · ${esc((d.crewNames || []).join(', ') || d.crewText || '')}</div>
+          ${d.last ? `<div class="crew">Last recorded mileage ${fmtNum(d.last.miles)}</div>` : ''}</div></div>
+    </section>
+    ${timelineHtml(d.timeline)}
+    <div class="errs" id="errs"></div>
+    ${lcStartWarn(d)}
+    <div class="card sec">
+      <h3>Start of day</h3>
+      <label class="lbl">Driver</label>
+      <select id="driver">
+        <option value="">Choose the driver…</option>
+        ${names.map((n) => `<option${n === (l.driver || ((d.crewNames || []).indexOf(SIGNED) !== -1 ? SIGNED : '')) ? ' selected' : ''}>${esc(n)}</option>`).join('')}
+      </select>
+      ${timeField('timeOut', 'Left the warehouse')}
+      <label class="lbl">Mileage out (odometer)</label>
+      <input type="text" class="bigin" inputmode="decimal" id="mileageOut" data-miles="1" placeholder="e.g. 45210" value="${esc(l.mileageOut || '')}">
+      ${photoField('odoOut', 'Odometer photo (optional)')}
+      <label class="lbl">Crew in uniform?</label>
+      ${chips('uniform', OPT.uniform, false, l.uniform ? [String(l.uniform).split(':')[0]] : [])}
+      <div id="uniformWrap" hidden>
+        <input type="text" id="uniformNote" placeholder="Who, and what’s missing?" value="${esc(/^No: /.test(l.uniform || '') ? l.uniform.slice(4) : '')}">
+      </div>
+      ${d.startedBy ? `<div class="muted" style="font-size:13px;margin-top:10px">${icon('check')} Started by <b>${esc(d.startedBy)}</b></div>` : ''}
+    </div>
+    <div class="card sec endday">
+      <h3>End of day</h3>
+      ${timeField('timeIn', 'Back inside the warehouse')}
+      <label class="lbl">Mileage in (odometer)</label>
+      <input type="text" class="bigin" inputmode="decimal" id="mileageIn" data-miles="1" placeholder="e.g. 45342" value="${esc(l.mileageIn || '')}">
+      ${photoField('odoIn', 'Odometer photo (optional)')}
+      <div class="calc" id="truckCalc"></div>
+      <div class="shot">
+        <h4>${icon('fuel')}Fuel</h4>
+        <div class="muted">Trucks should be filled up before coming back to the warehouse.</div>
+        <div class="pts">${icon('trophy')}<span>No fuel photo costs points for everyone on this truck today.</span></div>
+        <label class="lbl">Did you fill up before returning?</label>
+        ${chips('fueled', OPT.fueled, false, l.fueled ? [l.fueled] : [])}
+        <div id="fuelPhotoWrap" hidden>
+          ${photoField('fuel', 'Fuel gauge photo (after filling up)')}
+          ${l.hasFuelPhoto ? '<div class="photoinfo">✓ A fuel photo is already saved for today.</div>' : ''}
+        </div>
+        <div id="noFuelWrap" hidden>
+          <label class="lbl">Why not?</label>
+          ${chips('noFuel', OPT.noFuel, false, l.noFuelReason ? [l.noFuelReason] : [])}
+        </div>
+      </div>
+      <div class="shot">
+        <h4>${icon('box')}Back of the truck</h4>
+        <div class="muted">After unloading at the warehouse: the empty truck bed, swept, straps and blankets put away, nothing left behind.</div>
+        <div class="pts">${icon('trophy')}<span>No truck bed photo costs points for everyone on this truck today.</span></div>
+        ${photoField('truckBack', 'Truck bed photo')}
+        ${l.hasBackPhoto ? '<div class="photoinfo">✓ A truck bed photo is already saved for today.</div>' : ''}
+        <button type="button" class="linkbtn" data-act="skiptruck" style="text-align:left;padding-left:0">Can’t take a photo?</button>
+        <div id="truckSkipWrap" hidden>
+          ${chips('truckSkip', OPT.photoSkip, false)}
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <label class="lbl">Notes (optional)</label>
+      <textarea id="truckNotes" placeholder="Fuel, truck issues, anything else">${esc(l.notes || '')}</textarea>
+    </div>
+    <div class="actionbar"><div id="prog"></div><button class="big" id="truckBtn" data-act="save-truck">Save time sheet</button></div>
+    <button class="linkbtn" data-act="jobs">← Back to jobs</button>`;
+
+  [['timeOut', l.timeOut24], ['timeIn', l.timeIn24]].forEach(([f, saved]) => {
+    const v = saved || (d.stamps || {})[f] || JOB.phone[f];
+    if (v) document.getElementById(f).value = v;
+    setNote(f);
+  });
+  updateTruckCalc();
+  syncSections();
+  window.scrollTo(0, 0);
+}
+
+function updateTruckCalc() {
+  const el = $('#truckCalc');
+  if (!el) return;
+  const parts = [];
+  const mo = milesNum($('#mileageOut').value);
+  const mi = milesNum($('#mileageIn').value);
+  if (mo != null && mi != null) parts.push(mi >= mo ? `Miles driven: ${fmtNum(Math.round((mi - mo) * 10) / 10)}` : 'Mileage in is lower than mileage out');
+  const m = diffMin($('#timeOut').value, $('#timeIn').value);
+  if (m != null) parts.push(`Out of the warehouse ${fmtMin(m)}`);
+  el.textContent = parts.join(' · ');
+}
+
+async function saveTruck() {
+  const errs = [];
+  const confirms = [];
+  const p = {
+    dateKey: TRUCK.dateKey, vehicle: TRUCK.vehicle, driver: $('#driver').value,
+    timeOut: $('#timeOut').value, mileageOut: $('#mileageOut').value.trim(),
+    timeIn: $('#timeIn').value, mileageIn: $('#mileageIn').value.trim(),
+    notes: $('#truckNotes').value.trim(), photos: PHOTOS.odoOut.concat(PHOTOS.odoIn),
+    fueled: one('fueled'), noFuelReason: one('fueled') === 'No' ? one('noFuel') : '',
+    truckSkip: one('truckSkip'),
+    uniform: one('uniform'), uniformNote: one('uniform') === 'No' ? ($('#uniformNote') || {}).value || '' : '',
+  };
+  p.photos = p.photos.concat(PHOTOS.truckBack);
+  if (p.fueled === 'Yes') p.photos = p.photos.concat(PHOTOS.fuel);
+  const mo = milesNum(p.mileageOut);
+  const mi = milesNum(p.mileageIn);
+  if (!p.driver) errs.push('Choose the driver');
+  if (!p.timeOut) errs.push('Enter when you left the warehouse');
+  if (mo == null) errs.push('Enter the mileage out');
+  if ((p.timeIn || mi != null) && !(p.timeIn && mi != null)) errs.push('End of day: enter both the time back and the mileage in');
+  if (SIGNED) p.startedBy = SIGNED;
+  if (mo != null && mi != null && mi < mo) errs.push('Mileage in is lower than mileage out. Check the odometer.');
+  if (p.timeIn && mi != null) {
+    const had = TRUCK.log && TRUCK.log.hasFuelPhoto;
+    if (!p.fueled) errs.push('Fuel: did you fill up before returning?');
+    if (p.fueled === 'Yes' && !PHOTOS.fuel.length && !had) errs.push('Fuel: add a photo of the fuel gauge');
+    if (p.fueled === 'No' && !p.noFuelReason) errs.push('Fuel: pick why you didn’t fill up');
+    if (!PHOTOS.truckBack.length && !(TRUCK.log && TRUCK.log.hasBackPhoto) && !p.truckSkip) errs.push('Add a photo of the back of the truck (or tap “Can’t take a photo?”)');
+  }
+  if (p.uniform === 'No' && !String(p.uniformNote).trim()) errs.push('Uniform: say who isn’t in uniform and what’s missing');
+  const lcm = !(TRUCK.log && TRUCK.log.timeOut24) && p.timeOut ? lcMissingFor(TRUCK.dateKey, TRUCK.vehicle) : null;
+  if (lcm && lcm.missing.length && lcm.block) errs.push(`Load checks: ${lcm.missing.length} of ${lcm.need} ${lcm.need === 1 ? 'job isn’t' : 'jobs aren’t'} Loaded and Verified yet. Finish them before starting the day.`);
+  else if (lcm && lcm.missing.length) confirms.push(`Leave without all load checks? ${lcm.missing.length} of ${lcm.need} ${lcm.need === 1 ? 'job isn’t' : 'jobs aren’t'} loaded and verified yet. Leaving now costs the crew points, and managers get an email.`);
+  if (mo != null && mi != null && mi - mo > 500) confirms.push(`That’s ${fmtNum(mi - mo)} miles in one day. Is that right?`);
+  if (mo != null && TRUCK.last && Math.abs(mo - TRUCK.last.miles) > 100) confirms.push(`This truck was last at ${fmtNum(TRUCK.last.miles)} miles. Is ${fmtNum(mo)} right?`);
+  showErrs(errs);
+  if (errs.length) return;
+  for (const c of confirms) { if (!(await ask(c, '', 'Yes, that’s right'))) return; }
+  const btn = $('#truckBtn');
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  try {
+    p.phoneStamps = JOB.phone || {};
+    const photos = p.photos || [];
+    const r = await deliverWithPhotos('saveTruckDay', p, TRUCK.vehicle + ' time sheet', photos, { kind: 'truck', dateKey: TRUCK.dateKey, vehicle: TRUCK.vehicle });
+    clearPhoneStamps(JOB.key);
+    finishDraft();
+    const ended = p.timeIn && mi != null;
+    const tail = photos.length && r === 'sent' ? ` · ${photos.length} ${photos.length === 1 ? 'photo' : 'photos'} uploading` : '';
+    if (r === 'sent') toast((ended ? `Time sheet done · ${fmtNum(Math.round((mi - mo) * 10) / 10)} miles` : 'Start of day saved') + tail);
+    else toast('No signal. Time sheet saved on this phone and will send automatically.');
+    RETURN_TO = TRUCK.vehicle;
+    loadJobs(r !== 'sent');
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = 'Try again';
+    const msg = (e && e.message) || String(e);
+    if (msg.indexOf('PIN') !== -1) { handleErr(e); return; }
+    showErrs([msg.indexOf('Mileage') !== -1 || msg.indexOf('Load check') !== -1 ? msg : 'Couldn’t save. Check your signal and tap again. Your answers are still here.']);
+  }
+}
+
+function loadBadge(size, short) {
+  return `<span class="load ${esc(size)}">${esc(size)}${short ? '' : ' load'}</span>`;
+}
+function itemsInner(j) {
+  const l = j.load;
+  if (!l || !l.groups || !l.groups.length) return '';
+  return loadBadge(l.size) + l.groups.map((g) => `<span class="ichip">${esc(g.name || '')}</span>`).join('');
+}
+/* ---------- Calendar: Week / Month / Year ---------- */
+let ME = '';
+let ONLY_ME = false;
+let CAL_MODE = 'week';          // week | month | year
+let CAL_FOCUS = '';             // the date every view is built around (kept when switching views)
+try { ME = localStorage.getItem('twMe') || ''; ONLY_ME = localStorage.getItem('twOnlyMe') === '1'; CAL_MODE = localStorage.getItem('twCalMode') || 'week'; } catch (e) {}
+/* Signed in as yourself, the server says which schedule name is yours, so there's nothing to pick. */
+let ME_SIGNED = false;
+try { ME_SIGNED = localStorage.getItem('twMeSigned') === '1'; } catch (e) {}
+function takeMe(d) {
+  if (!d || typeof d.meSigned !== 'boolean' || d.fromCache) return;
+  ME_SIGNED = d.meSigned;
+  if (ME_SIGNED) ME = d.me || '';
+  try { localStorage.setItem('twMeSigned', ME_SIGNED ? '1' : '0'); localStorage.setItem('twMe', ME); } catch (e) {}
+  if (!ME) ONLY_ME = false;
+}
+let CAL = null;                 // names, truck colors, today, how far ahead this person can see
+const CAL_DAYS = {};            // dateKey -> day (trucks, crew, jobs), filled as ranges load
+const CAL_YEARS = {};           // year -> { dateKey: [trucks, jobs] }
+let CAL_SEQ = 0;
+let CAL_ANIM = '';
+const CAL_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const ck = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const kd = (k) => new Date(k + 'T12:00:00');
+const addD = (k, n) => { const d = kd(k); d.setDate(d.getDate() + n); return ck(d); };
+const weekStartK = (k) => addD(k, -kd(k).getDay());  // Sunday
+const monthStartK = (k) => k.slice(0, 8) + '01';
+const monthEndK = (k) => { const d = kd(monthStartK(k)); return ck(new Date(d.getFullYear(), d.getMonth() + 1, 0)); };
+function calCanYear() { return !!(CAL && CAL.full); }
+function calRange() {
+  if (CAL_MODE === 'month') { const a = weekStartK(monthStartK(CAL_FOCUS)), b = addD(weekStartK(monthEndK(CAL_FOCUS)), 6); return [a, b]; }
+  const a = weekStartK(CAL_FOCUS); return [a, addD(a, 6)];
+}
+function calHave(a, b) { for (let k = a; k <= b; k = addD(k, 1)) { if (CAL && (k > CAL.maxKey || k < CAL.minKey)) continue; if (!CAL_DAYS[k]) return false; } return !!CAL; }
+function calKeep(d) {
+  takeMe(d);
+  CAL = { names: d.names, truckColors: d.truckColors, todayKey: d.todayKey, maxKey: d.maxKey || addD(d.todayKey, 14), minKey: d.minKey || d.todayKey, full: !!d.full, version: d.version, savedAt: d.savedAt || Date.now(), fromCache: d.fromCache };
+  takeTruckColors(d);
+  (d.days || []).forEach((x) => { CAL_DAYS[x.dateKey] = x; });
+}
+function calSaveCopy() {
+  /* a copy of the next ~5 weeks on this phone, for no-signal days */
+  if (!CAL) return;
+  const t = CAL.todayKey, end = addD(t, 35), days = Object.keys(CAL_DAYS).filter((k) => k >= addD(t, -7) && k <= end).map((k) => CAL_DAYS[k]);
+  save('twCal2', Object.assign({}, CAL, { days, savedAt: Date.now() }));
+}
+
+async function loadCalendar(quiet) {
+  VIEW = 'calendar';
+  if (!CAL) { const c = read('twCal2', null); if (c && c.todayKey) { c.fromCache = false; calKeep(c); CAL.stale = true; } }
+  if (CAL && CAL.todayKey !== dayKeyFor(0)) CAL.stale = true;
+  if (!CAL_FOCUS) CAL_FOCUS = dayKeyFor(0);
+  if (CAL_MODE === 'year' && CAL && !CAL.full) CAL_MODE = 'week';
+  const seq = ++CAL_SEQ;
+  const [a, b] = calRange();
+  const have = CAL_MODE === 'year' ? !!CAL_YEARS[CAL_FOCUS.slice(0, 4)] : calHave(a, b);
+  if (CAL && (have || !quiet)) renderCalendar(!have);
+  else if (!quiet && !CAL) { setChrome('calendar'); loading('Loading the calendar…', 'calendar'); }
+  try {
+    if (isOffline()) throw new Error('offline');
+    if (CAL_MODE === 'year') {
+      if (!CAL || !CAL.version) { const d0 = await callT('getCalendarRange', 20000, PIN, dayKeyFor(0), dayKeyFor(0), MGR_PIN || ''); d0.savedAt = Date.now(); calKeep(d0); }
+      const y = CAL_FOCUS.slice(0, 4);
+      const yd = await callT('getCalendarYear', 30000, PIN, y, MGR_PIN || '');
+      CAL_YEARS[y] = yd.days || {};
+    } else {
+      const d = await callT('getCalendarRange', 20000, PIN, a, b, MGR_PIN || '');
+      d.savedAt = Date.now();
+      calKeep(d);
+      if (d.version) SEEN_VER = d.version;
+      calSaveCopy();
+    }
+    if (VIEW !== 'calendar' || seq !== CAL_SEQ) return;
+    CAL.stale = false;
+    bgRender(() => keepScroll(true, () => renderCalendar(false)));
+    LAST_LOAD = Date.now();
+    calPrefetch();
+  } catch (e) {
+    if (VIEW !== 'calendar' || seq !== CAL_SEQ) return;
+    const msg = (e && e.message) || String(e);
+    if (msg.indexOf('MANAGER') !== -1) { CAL_MODE = 'week'; return loadCalendar(); }
+    if (!isNetErr(e) && !isOffline()) { if (!quiet) handleErr(e); return; }
+    if (CAL) { CAL.fromCache = true; bgRender(() => keepScroll(true, () => renderCalendar(false))); } else if (!quiet) showNoCache();
+  }
+}
+/* Load the next week / month in the background so paging forward is instant. */
+function calPrefetch() {
+  if (CAL_MODE === 'year' || !CAL || isOffline()) return;
+  const next = CAL_MODE === 'month' ? addD(monthEndK(CAL_FOCUS), 1) : addD(weekStartK(CAL_FOCUS), 7);
+  const a = CAL_MODE === 'month' ? weekStartK(next) : next, b = CAL_MODE === 'month' ? addD(weekStartK(monthEndK(next)), 6) : addD(next, 6);
+  if (a > CAL.maxKey || calHave(a, b)) return;
+  callT('getCalendarRange', 20000, PIN, a, b, MGR_PIN || '').then((d) => { (d.days || []).forEach((x) => { CAL_DAYS[x.dateKey] = x; }); }).catch(() => {});
+}
+/* Paging and switching views keep the same date in view. */
+function calGo(dir) {
+  const f = CAL_FOCUS || dayKeyFor(0);
+  if (dir === 0) { CAL_ANIM = 'fade'; CAL_FOCUS = dayKeyFor(0); }
+  else if (CAL_MODE === 'week') { CAL_FOCUS = addD(weekStartK(f), 7 * dir); CAL_ANIM = dir > 0 ? 'next' : 'prev'; }
+  else if (CAL_MODE === 'month') { const d = kd(monthStartK(f)); CAL_FOCUS = ck(new Date(d.getFullYear(), d.getMonth() + dir, 1)); CAL_ANIM = dir > 0 ? 'next' : 'prev'; }
+  else { CAL_FOCUS = (Number(f.slice(0, 4)) + dir) + f.slice(4, 8) + '01'; CAL_ANIM = dir > 0 ? 'next' : 'prev'; }
+  /* keep "this week / this month" pointing at today when paging back to it */
+  const t = dayKeyFor(0);
+  if (CAL_MODE === 'week' && weekStartK(CAL_FOCUS) === weekStartK(t)) CAL_FOCUS = t;
+  if (CAL_MODE === 'month' && monthStartK(CAL_FOCUS) === monthStartK(t)) CAL_FOCUS = t;
+  loadCalendar();
+}
+function calMode(m, focus) {
+  if (m === 'year' && !calCanYear()) return;
+  if (focus) CAL_FOCUS = focus;
+  CAL_ANIM = m === 'week' && CAL_MODE !== 'week' ? 'zoomin' : m === 'year' || (m === 'month' && CAL_MODE === 'week') ? 'zoomout' : 'zoomin';
+  CAL_MODE = m;
+  try { localStorage.setItem('twCalMode', m); } catch (e) {}
+  loadCalendar();
+}
+function calDayLabel(k) { const d = kd(k); return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); }
+function calHeader() {
+  const f = kd(CAL_FOCUS), y = f.getFullYear();
+  if (CAL_MODE === 'year') return { title: String(y), sub: 'Busy days at a glance · tap a month' };
+  if (CAL_MODE === 'month') return { title: `${CAL_MONTHS[f.getMonth()]} <span class="cy">${y}</span>`, sub: 'Tap a day to see that week' };
+  const a = weekStartK(CAL_FOCUS), b = addD(a, 6), ad = kd(a), bd = kd(b);
+  const title = ad.getMonth() === bd.getMonth() ? `${CAL_MONTHS[ad.getMonth()]} <span class="cy">${ad.getFullYear()}</span>`
+    : `${CAL_MONTHS[ad.getMonth()].slice(0, 3)} – ${CAL_MONTHS[bd.getMonth()].slice(0, 3)} <span class="cy">${bd.getFullYear()}</span>`;
+  const t = dayKeyFor(0), ws = weekStartK(t);
+  const rel = a === ws ? 'This week' : a === addD(ws, 7) ? 'Next week' : a === addD(ws, -7) ? 'Last week' : 'Week';
+  return { title, sub: `${rel} · ${calDayLabel(a)} – ${calDayLabel(b)}${a > addD(t, 13) ? ' · may still change' : ''}` };
+}
+function calNav() {
+  const t = dayKeyFor(0);
+  const [a, b] = CAL_MODE === 'year' ? [CAL_FOCUS.slice(0, 4) + '-01-01', CAL_FOCUS.slice(0, 4) + '-12-31'] : CAL_MODE === 'month' ? [monthStartK(CAL_FOCUS), monthEndK(CAL_FOCUS)] : [weekStartK(CAL_FOCUS), addD(weekStartK(CAL_FOCUS), 6)];
+  const atToday = t >= a && t <= b;
+  const canNext = !CAL || b < CAL.maxKey, canPrev = !CAL || a > CAL.minKey;
+  const unit = CAL_MODE === 'year' ? 'year' : CAL_MODE === 'month' ? 'month' : 'week';
+  return `<div class="calnav">
+    <div class="seg calmodes" role="tablist">${[['week', 'Week'], ['month', 'Month']].concat(calCanYear() ? [['year', 'Year']] : []).map(([m, l]) => `<button role="tab" aria-selected="${CAL_MODE === m}" class="${CAL_MODE === m ? 'on' : ''}" data-act="calmode" data-m="${m}">${l}</button>`).join('')}</div>
+    <div class="calarrows">
+      <button class="calarrow" data-act="calgo" data-dir="-1" aria-label="Previous ${unit}"${canPrev ? '' : ' disabled'}>${icon('chevL')}</button>
+      <button class="caltoday${atToday ? ' at' : ''}" data-act="calgo" data-dir="0"${atToday ? ' disabled' : ''}>Today</button>
+      <button class="calarrow" data-act="calgo" data-dir="1" aria-label="Next ${unit}"${canNext ? '' : ' disabled'}>${icon('chevR')}</button>
+    </div></div>`;
+}
+function calMine(day) { return ME ? day.vehicles.filter((v) => (v.crewNames || []).indexOf(ME) !== -1) : []; }
+/* What each job is, at a glance: kind of items only, never quantities (those come from the pull sheet on the day). */
+/* Shared job: what the other truck(s) have done, live, with times. */
+function partnerHtml(j) {
+  if (!j.partners || !j.partners.length) return `<div class="alsoon">${icon('truck')} Also on this job: ${esc(j.alsoOn.join(', '))}</div>`;
+  return `<div class="alsoon">${icon('truck')} Also on this job (one team, shared points):</div>${j.partners.map((p) => {
+    const bits = [];
+    if (p.arrive) bits.push('on site ' + clock12(p.arrive) + (p.leave ? '–' + clock12(p.leave) : ''));
+    if (p.sent === 'full') { const n = (p.del || 0) + (p.pu || 0); bits.push(`<b>report sent${p.at ? ' ' + esc(p.at) : ''}</b>${p.by ? ' by ' + esc(p.by) : ''}${n ? ' · ' + n + ' photo' + (n === 1 ? '' : 's') : ''}`); }
+    else if (p.sent === 'times') bits.push('sent their times' + (p.at ? ' ' + esc(p.at) : ''));
+    else if (p.started) bits.push(`started the report ${esc(p.started)}${p.by ? ' (' + esc(p.by) + ')' : ''}`);
+    else bits.push('no report yet');
+    return `<div class="partner${p.sent === 'full' ? ' sent' : ''}"><span class="dot" style="background:${truckColor(p.vehicle)}"></span><span><b>${esc(p.vehicle)}</b> · ${bits.join(' · ')}</span></div>`;
+  }).join('')}`;
+}
+function calPreview(v) {
+  if (!v.list || !v.list.length) return '';
+  return `<ul class="calprev">${v.list.map((j) => `<li><div class="cpn"><span class="cpk ${j.kind === 'Pickup' ? 'pu' : 'del'}">${j.kind === 'Pickup' ? 'PU' : j.kind === 'Delivery' ? 'DEL' : esc(j.kind || '')}</span><b>${esc(j.name)}</b></div>
+    ${j.city || j.time ? `<div class="cpm">${[j.city, j.time].filter(Boolean).map(esc).join(' · ')}</div>` : ''}
+    ${j.items && j.items.length ? `<div class="cpi">${j.items.map((x) => `<span>${esc(x)}</span>`).join('')}</div>` : ''}</li>`).join('')}</ul>`;
+}
+function calWeek(wait) {
+  const a = weekStartK(CAL_FOCUS), t = dayKeyFor(0);
+  let h = '', shown = 0, curMonth = '';
+  for (let i = 0; i < 7; i++) {
+    const k = addD(a, i), d = kd(k), day = CAL_DAYS[k];
+    const beyond = CAL && k > CAL.maxKey;
+    const mk = k.slice(0, 7);
+    if (mk !== curMonth) { if (curMonth) h += '</div>'; h += `<div class="group-h calmh">${CAL_MONTHS[d.getMonth()]} ${d.getFullYear()}</div><div class="rows">`; curMonth = mk; }
+    const mineV = day ? calMine(day) : [];
+    if (ONLY_ME && ME && day && !mineV.length) continue;
+    shown++;
+    const off = Math.round((kd(k) - kd(t)) / 86400000);
+    const cls = ['calday'];
+    if (k === t) cls.push('today');
+    if (k < t) cls.push('past');
+    if (mineV.length) cls.push('mine');
+    if (!day || !day.vehicles.length) cls.push('noj');
+    if (CAL_FOCUS === k && k !== t) cls.push('focus');
+    const body = beyond ? '<div class="muted">Not shown yet · check back closer to the day</div>'
+      : !day ? `<div class="muted">${wait ? 'Loading…' : 'Not loaded'}</div>`
+      : !day.found ? '<div class="muted">Not on the schedule yet</div>'
+      : !day.vehicles.length ? '<div class="muted">No jobs</div>'
+      : (mineV.length ? `<div class="youare">${icon('star', '', 'currentColor')}You’re on ${mineV.map((v) => esc(v.vehicle)).join(' & ')}${mineV[0].starts && mineV[0].starts[ME] ? ` · start ${esc(mineV[0].starts[ME].t)}` : ''}</div>` : '') +
+        day.vehicles.map((v) => {
+          const crew = v.crewNames && v.crewNames.length ? v.crewNames.map((n) => (n === ME ? `<b>${pname(n)}</b>` : pname(n))).join(', ') : esc(v.crewText);
+          return `<div class="caltruck"><div class="tl"><span class="dot" style="background:${truckColor(v.vehicle)}"></span><span class="tn">${esc(v.vehicle)}</span>${loadBadge(v.load, true)}</div>
+            <div class="tc">${v.jobs} ${v.jobs === 1 ? 'job' : 'jobs'} · ${crew}</div>${calPreview(v)}</div>`;
+        }).join('');
+    const tap = day && day.vehicles.length && off >= -pastDays();
+    h += `<${tap ? 'button' : 'div'} class="${cls.join(' ')}"${tap ? ` data-act="calday" data-off="${off}"` : ''} data-k="${k}">
+      <div class="caldate"><div class="wd">${k === t ? 'Today' : esc(d.toLocaleDateString('en-US', { weekday: 'short' }))}</div><div class="dn">${d.getDate()}</div></div>
+      <div class="calbody">${body}</div>${tap ? icon('chevR', 'chev') : ''}</${tap ? 'button' : 'div'}>`;
+  }
+  if (curMonth) h += '</div>';
+  if (!shown) h += `<div class="card center"><div class="empty">${icon('calendar')}</div><h3>You’re not on the schedule this week</h3><p class="muted">Nothing this week lists ${esc(ME)}. Try the next week, or turn off “Only days I’m on”.</p></div>`;
+  return h;
+}
+function calMonth(wait) {
+  const m0 = monthStartK(CAL_FOCUS), m1 = monthEndK(CAL_FOCUS), a = weekStartK(m0), b = addD(weekStartK(m1), 6), t = dayKeyFor(0);
+  let h = `<div class="mgrid" role="grid" aria-label="${CAL_MONTHS[kd(m0).getMonth()]} ${kd(m0).getFullYear()}">` + ['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((x, i) => `<div class="mwd" aria-hidden="true" title="${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][i]}">${x}</div>`).join('');
+  for (let k = a; k <= b; k = addD(k, 1)) {
+    const day = CAL_DAYS[k], inM = k >= m0 && k <= m1, beyond = CAL && k > CAL.maxKey;
+    const v = day ? day.vehicles : [], mine = day ? calMine(day).length : 0;
+    const cls = ['mcell'];
+    if (!inM) cls.push('out');
+    if (k === t) cls.push('today');
+    if (k < t) cls.push('past');
+    if (beyond) cls.push('beyond');
+    if (mine) cls.push('mine');
+    if (k === CAL_FOCUS && k !== t) cls.push('focus');
+    const dots = v.slice(0, 4).map((x) => `<i style="background:${truckColor(x.vehicle)}"></i>`).join('') + (v.length > 4 ? `<b>+${v.length - 4}</b>` : '');
+    const jobs = v.reduce((n, x) => n + x.jobs, 0);
+    const label = `${kd(k).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}: ${beyond ? 'not shown yet' : !day ? (wait ? 'loading' : 'not loaded') : v.length ? `${v.length} ${v.length === 1 ? 'truck' : 'trucks'}, ${jobs} ${jobs === 1 ? 'job' : 'jobs'}` : 'no jobs'}${mine ? ', you’re on' : ''}`;
+    h += `<button class="${cls.join(' ')}" data-act="calpick" data-k="${k}" aria-label="${esc(label)}"${beyond ? ' disabled' : ''}>
+      <span class="mdn">${kd(k).getDate()}</span><span class="mdots">${dots}</span>${v.length ? `<span class="mjobs">${jobs}</span>` : ''}</button>`;
+  }
+  h += '</div>';
+  if (CAL && !CAL.full && b > CAL.maxKey) h += `<p class="muted calfoot">Days after ${calDayLabel(CAL.maxKey)} show up as the schedule gets closer.</p>`;
+  else h += `<p class="muted calfoot">Dots are trucks out (colored by truck). The number is jobs that day.${ME ? ' A ring means you’re on.' : ''}</p>`;
+  return h;
+}
+function calYear(wait) {
+  const y = Number(CAL_FOCUS.slice(0, 4)), D = CAL_YEARS[String(y)] || {}, t = dayKeyFor(0);
+  const max = Math.max(1, ...Object.keys(D).map((k) => D[k][1]));
+  let h = '<div class="ygrid">';
+  for (let m = 0; m < 12; m++) {
+    const m0 = ck(new Date(y, m, 1)), m1 = monthEndK(m0);
+    let jobs = 0, busy = 0;
+    let cells = '';
+    for (let i = 0; i < kd(m0).getDay(); i++) cells += '<i class="yx"></i>';
+    for (let k = m0; k <= m1; k = addD(k, 1)) {
+      const v = D[k];
+      const lvl = v ? Math.min(4, Math.ceil((v[1] / max) * 4)) : 0;
+      if (v) { jobs += v[1]; busy++; }
+      cells += `<i class="yd l${lvl}${k === t ? ' ytoday' : ''}"></i>`;
+    }
+    h += `<button class="ymonth${m0.slice(0, 7) === t.slice(0, 7) ? ' cur' : ''}" data-act="calpickm" data-k="${m0}" aria-label="${CAL_MONTHS[m]} ${y}: ${jobs} jobs on ${busy} days">
+      <span class="ymt">${CAL_MONTHS[m].slice(0, 3)}</span><span class="ycells">${cells}</span><span class="ymn">${wait && !CAL_YEARS[String(y)] ? '…' : jobs ? `${jobs.toLocaleString('en-US')} jobs` : 'No jobs'}</span></button>`;
+  }
+  h += '</div><div class="ylegend muted">Fewer jobs <i class="yd l1"></i><i class="yd l2"></i><i class="yd l3"></i><i class="yd l4"></i> More</div>';
+  return h;
+}
+function renderCalendar(wait) {
+  VIEW = 'calendar';
+  setChrome('calendar');
+  if (!CAL_FOCUS) CAL_FOCUS = dayKeyFor(0);
+  const H = calHeader();
+  let html = `<div class="ltitle calhead"><div class="calbrow">Calendar</div><h1>${H.title}</h1><div class="lsub">${H.sub}</div>${CAL ? updLine(Object.assign({}, CAL, { stale: CAL.stale || wait })) : ''}</div>`;
+  if (CAL && CAL.fromCache) html += `<div class="cachenote">${icon('nosignal')}<span>No signal. Showing the calendar saved at ${fmtClockMs(CAL.savedAt)}.</span></div>`;
+  html += calNav();
+  const onlyRow = ME && CAL_MODE === 'week' ? `<div class="row"><span class="grow">Only days I’m on</span><button class="switch" role="switch" aria-checked="${ONLY_ME}" aria-label="Only days I’m on" data-act="onlyme" data-v="${ONLY_ME ? '0' : '1'}"></button></div>` : '';
+  if (CAL_MODE !== 'year' && CAL && !ME_SIGNED) html += `<div class="rows calme">
+    <label class="row"><span class="grow">I am</span><select id="meSel" aria-label="Your name"><option value="">Choose…</option>${(CAL.names || []).map((n) => `<option${n === ME ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
+    ${onlyRow}
+  </div>`;
+  else if (CAL_MODE === 'week' && CAL && ME) html += `<div class="rows calme">${onlyRow}</div>`;
+  const body = CAL_MODE === 'year' ? calYear(wait) : CAL_MODE === 'month' ? calMonth(wait) : calWeek(wait);
+  html += `<div class="calview${CAL_ANIM ? ' a-' + CAL_ANIM : ''}${wait ? ' waiting' : ''}">${body}</div>`;
+  CAL_ANIM = '';
+  app.innerHTML = html;
+  if (CAL_MODE === 'week' && CAL_FOCUS !== dayKeyFor(0)) { const el = app.querySelector(`.calday[data-k="${CAL_FOCUS}"]`); if (el && el.getBoundingClientRect().top > innerHeight * 0.7) el.scrollIntoView({ block: 'center' }); }
+}
+
+/* A stop with no contract (subrent pickup or return, vendor run): details, items and Arrived / Leaving, no report. */
+function stopCard(s, canReport) {
+  const t = siteTimes(s);
+  const kind = s.delPu ? s.delPu.charAt(0) + s.delPu.slice(1).toLowerCase() : 'Stop';
+  const pill = canReport && t.leave ? `<span class="pill Completed">${icon('check')}Done</span>` : '<span class="pill stoppill">Stop</span>';
+  return `<article class="jobcard stopcard">
+    <div class="jobtop">
+      <div class="grow"><div class="name">${esc(s.jobName)}</div>
+        <div class="muted">${esc(kind)} · no contract, no report needed</div></div>
+      ${pill}
+    </div>
+    ${infoRows(s)}
+    ${s.itemsText ? `<div class="stopitems"><div class="lbl2">Items</div><div class="pre">${esc(s.itemsText)}</div></div>` : ''}
+    ${(s.flags || []).length ? `<div class="items">${(s.flags || []).map((f) => `<span class="flag ${f.color}">${esc(f.text)}</span>`).join('')}</div>` : ''}
+    ${s.notes ? `<div class="stopnote pre">${linkPhones(s.notes)}</div>` : ''}
+    ${s.contacts && s.contacts.length ? `<details><summary>Contacts</summary><div class="pre">${linkPhones(s.contacts.join('\n'))}</div></details>` : ''}
+    ${canReport ? siteRow(s) : ''}
+    ${canReport ? delayRow(s) : ''}
+  </article>`;
+}
+function jobCard(j, canReport) {
+  const st = j.status;
+  const past = !canReport && LAST_DATA && LAST_DATA.past && VIEW === 'list';
+  const pill = !canReport && !past ? ''
+    : past && st === 'Pending' ? '<span class="pill NotCompleted">No report</span>'
+    : st === 'Completed' ? `<span class="pill Completed">${icon('check')}Done</span>`
+    : st === 'Not Completed' ? '<span class="pill NotCompleted">Not done</span>'
+    : st === 'Queued' ? `<span class="pill Queued">${isOffline() ? 'Saved on phone' : 'Sending…'}</span>`
+    : '<span class="pill Pending">Report due</span>';
+  const more = [];
+  if (j.contacts && j.contacts.length) more.push(`<div class="lbl2">Contacts</div><div class="pre">${linkPhones(j.contacts.join('\n'))}</div>`);
+  if (j.notes) more.push(`<div class="lbl2">Notes</div><div class="pre">${linkPhones(j.notes)}</div>`);
+  const kind = /DEL/.test(j.delPu || '') ? 'Delivery' : /PU/.test(j.delPu || '') ? 'Pickup' : (j.delPu || '');
+  if (canReport && st !== 'Pending') {
+    /* Finished jobs fold into one line; tap to see everything again. */
+    const t = siteTimes(j);
+    const when = t.arrive ? ` · ${fmt12(t.arrive)}${t.leave ? '–' + fmt12(t.leave) : ''}` : '';
+    return `<details class="jobcard donejob" data-key="${esc(j.key)}"${OPEN_DONE.has(j.key) ? ' open' : ''}>
+      <summary class="donesum"><div class="grow"><div class="name">${esc(j.jobName)}</div>
+        <div class="muted">${esc(kind)}${kind ? ' · ' : ''}#${esc(j.contract)}${when}</div>${j.alsoOn ? `<div class="alsoon">${icon('truck')} Also: ${esc(j.alsoOn.join(', '))}</div>` : ''}</div>${pill}<span class="chev">${icon('chevR')}</span></summary>
+      <div class="donebody">
+        ${infoRows(j)}
+        ${(j.flags || []).length || (j.load && j.load.groups && j.load.groups.length) ? `<div class="items">${itemsInner(j)}${(j.flags || []).map((f) => `<span class="flag ${f.color}">${esc(f.text)}</span>`).join('')}</div>` : ''}
+        ${more.length ? `<details><summary>Contacts & notes</summary>${more.join('')}</details>` : ''}
+        ${siteRow(j)}
+        ${delayRow(j)}
+        ${vidRow(j)}
+        ${signRow(j)}
+        ${shareNote(j)}
+        ${reportBtn(j, st, true)}
+      </div>
+    </details>`;
+  }
+  return `<article class="jobcard">
+    <div class="jobtop">
+      <div class="grow"><button class="name jsname" data-act="jobsum" data-key="${esc(j.key)}">${esc(j.jobName)}</button>
+        <div class="muted">${esc(kind)}${kind ? ' · ' : ''}#${esc(j.contract)}</div>
+        ${j.movedFrom ? `<div class="moved">${icon('truck')} Moved from ${esc(j.movedFrom)}</div>` : ''}
+        ${j.alsoOn ? partnerHtml(j) : ''}</div>
+      ${pill}
+    </div>
+    ${infoRows(j)}
+    ${(j.flags || []).length || (j.load && j.load.groups && j.load.groups.length) ? `<div class="items">${itemsInner(j)}${(j.flags || []).map((f) => `<span class="flag ${f.color}">${esc(f.text)}</span>`).join('')}</div>` : ''}
+    ${more.length ? `<details><summary>Contacts & notes</summary>${more.join('')}</details>` : ''}
+    ${lcRow(j)}
+    ${j.handoff && st === 'Pending' ? handoffHtml(j.handoff, j.key) : ''}
+    ${canReport ? siteRow(j) : ''}
+    ${canReport ? delayRow(j) : ''}
+    ${canReport ? vidRow(j) : ''}
+    ${canReport ? signRow(j) : ''}
+    ${shareNote(j)}
+    ${canReport ? reportBtn(j, st, false) : ''}
+  </article>`;
+}
+/* Truck + decor on one job: one shared report (the truck's). Either team's lead fills it in or updates it. */
+function shareNote(j) {
+  const with_ = j.shareKey ? [j.shareVehicle] : (j.sharedWith || []);
+  if (!with_.length) return '';
+  return `<div class="sharenote">${icon('person')}<span>One report with <b>${esc(with_.join(', '))}</b>. ${j.shareKey ? 'The truck and decor leads share it' : 'The decor lead can fill it in or update it too'}.</span></div>`;
+}
+function reportBtn(j, st, done) {
+  const key = j.shareKey || j.key;
+  const shared = !!(j.shareKey || (j.sharedWith && j.sharedWith.length));
+  if (st === 'Pending') return `<button class="big small" data-act="job" data-key="${esc(key)}">Fill out report</button>`;
+  // A shared report opens with what's already in it (lead or above), so nobody wipes out the other team's answers.
+  if (shared) return MGR_PIN && roleRank() >= 2 ? `<button class="big small tint" data-act="shedit" data-key="${esc(key)}">Update report</button>${roleRank() >= 3 ? addBtn(key, j) : ''}`
+    : `<p class="muted" style="margin:4px 0 0;font-size:13px">Report sent. A lead from either team can update it.</p>`;
+  // Managers update the sent report itself (opens with what's in it) and can add photos or notes without touching the rest.
+  if (MGR_PIN && roleRank() >= 3) return `<button class="big small tint" data-act="shedit" data-key="${esc(key)}">Update report</button>${addBtn(key, j)}`;
+  return `<button class="big small tint" data-act="job" data-key="${esc(key)}">Update report</button>`;
+}
+function addBtn(key, j) {
+  return `<button class="big small gray" data-act="repadd" data-key="${esc(key)}" data-kind="${esc(j.delPu || '')}" data-t="${esc(j.jobName || '')}" style="margin-top:6px">${icon('camera')}Add photos or notes</button>`;
+}

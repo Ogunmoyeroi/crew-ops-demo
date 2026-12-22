@@ -1,0 +1,1166 @@
+const OPT = {
+  work: ['Drop-off', 'Setup', 'Teardown', 'Pickup'],
+  crewSize: ['1', '2', '3', '4', '5', '6+'],
+  conditions: ['Normal', 'Rain', 'Heat / Cold', 'Wind', 'Mud / Difficult access', 'Tough setup'],
+  ranLong: ['No', 'Under 30 min', '30–60 min', 'Over an hour'],
+  outcome: ['All good', 'Delay', 'Runback', 'Damaged / Missing'],
+  delayReason: ['Client not ready', 'Venue not ready / access', 'Weather', 'Previous job ran over', 'Waiting on Tentwell (item or info)', 'Other'],
+  causedBy: ['Client / Venue', 'Weather', 'Sales', 'Warehouse', 'Decor', 'Custom Decor', 'Delivery', 'Logistics', 'Not sure'],
+  crewWaiting: ['1', '2', '3', '4', '5+'],
+  rbReason: ['Item forgotten', 'Wrong item / quantity', 'Item broken or not ready', 'Order changed last minute', 'Client added items on site'],
+  rbCause: ['Tentwell', 'Client'],
+  rbReasonTw: ['Missing item', 'Wrong item / quantity', 'Broken or not ready', 'Loading error', 'Other'],
+  rbItemType: ['Tent & poles', 'Tables', 'Chairs', 'Linens', 'Lighting & power', 'Decor', 'Dance floor & staging', 'Heating & cooling', 'Bar & catering', 'Other'],
+  rbReasonClient: ['Order changed last minute', 'Client added items on site', 'Client or site not ready', 'Other'],
+  rbBill: ['Sales lead decides', 'Bill the client', 'No charge'],
+  uniform: ['Yes', 'No'],
+  rbDept: ['Delivery', 'Warehouse', 'Tent', 'Decor', 'Custom Decor', 'Sales', 'Logistics', 'Client', 'Not sure'],
+  rbBy: ['Same crew', 'Different truck'],
+  dmgType: ['Damaged', 'Missing'],
+  dmgCause: ['Client / Guests', 'Transport', 'Setup / Teardown', 'Weather', 'Unknown'],
+  extra: ['No', 'Yes'],
+  tentQuality: ['Clean', 'Dirty', 'Wet', 'Leaves / debris', 'Damaged'],
+  notDone: ['Ran out of time', 'Client changed plans', 'Weather', 'Moved to another truck', 'Other'],
+  photoSkip: ['Phone or camera problem', 'Client or venue didn’t allow it', 'Too dark', 'Other'],
+  fueled: ['Yes', 'No'],
+  noFuel: ['Didn’t need fuel', 'Station closed', 'Ran out of time', 'Fuel card problem', 'Other'],
+};
+
+let PIN = '';
+try { PIN = localStorage.getItem('twCrewPin') || ''; } catch (e) {}
+/* What this phone's storage looked like when the page opened (to find out why someone ends up signed out). */
+const BOOT_STORE = (() => { try { return { device: !!localStorage.getItem('twDevice'), signed: localStorage.getItem('twSigned') || '', kept: localStorage.getItem('twKept') || '', keep: localStorage.getItem('twKeep') || '', pin: !!PIN }; } catch (e) { return { blocked: true }; } })();
+let OFFSET = 0;
+let JOB = null;
+let PHOTOS = { delay: [], damage: [], delivery: [], pickup: [] };
+let TRUCK = null;
+let RETURN_TO = null;
+let LAST_DATA = null;
+const OPEN_DONE = new Set();
+let TRUCK_FILTER = '';
+try { TRUCK_FILTER = localStorage.getItem('twTruck') || ''; } catch (e) {}
+const TRUCK_COLORS = ['#1f6feb', '#d9480f', '#2b8a3e', '#7e22ce', '#c2255c', '#0b7285', '#b35c00', '#364fc7', '#5f3dc4', '#087f5b'];
+let TC_OVR = {};
+try { TC_OVR = JSON.parse(localStorage.getItem('twTruckColors') || '{}') || {}; } catch (e) {}
+/* After the 2027 truck IDs start, the old name shows next to the new one through March ("BT1 · Falcon"). */
+let TF_OVR = {};
+try { TF_OVR = JSON.parse(localStorage.getItem('twTruckFormer') || '{}') || {}; } catch (e) {}
+function takeTruckColors(d) {
+  if (!d || !d.truckColors) return;
+  TC_OVR = d.truckColors;
+  if (d.truckFormer) TF_OVR = d.truckFormer;
+  try { localStorage.setItem('twTruckColors', JSON.stringify(TC_OVR)); localStorage.setItem('twTruckFormer', JSON.stringify(TF_OVR)); } catch (e) {}
+}
+function truckFormerHtml(name) { const f = TF_OVR[name]; return f ? ` <span class="vformer">· ${esc(f)}</span>` : ''; }
+function truckColor(name) {
+  if (TC_OVR[name]) return TC_OVR[name];
+  let h = 0;
+  for (const c of String(name)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return TRUCK_COLORS[h % TRUCK_COLORS.length];
+}
+
+const app = document.getElementById('app');
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = (n) => String(n).padStart(2, '0');
+
+/* ---------- Icons (line style) ---------- */
+const ICON_PATHS = {
+  truck: '<path d="M3 6.5h11v9.5H3z"/><path d="M14 10h4l3 3v3h-7"/><circle cx="7" cy="17.5" r="1.8"/><circle cx="17" cy="17.5" r="1.8"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  chart: '<path d="M5 20v-8M11 20V5M17 20v-6M3 20h18"/>',
+  money: '<circle cx="12" cy="12" r="9"/><path d="M12 6.5v11M15 9.2c-.4-1-1.6-1.7-3-1.7-1.8 0-3 .9-3 2.2 0 3 6 1.6 6 4.6 0 1.3-1.3 2.2-3 2.2-1.5 0-2.7-.7-3.1-1.8"/>',
+  sliders: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
+  trendUp: '<path d="M3 17l6-6 4 4 8-8M15 7h6v6"/>',
+  doc: '<rect x="5" y="3" width="14" height="18" rx="2.5"/><path d="M9 8h6M9 12h6M9 16h4"/>',
+  pin: '<path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/>',
+  map: '<path d="M9 4 3 6.5v13.5L9 17.5l6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>',
+  phone: '<path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z"/>',
+  extlink: '<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  pencil: '<path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M14 6l4 4"/>',
+  person: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
+  video: '<rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="M15.5 10.5l6-3.5v10l-6-3.5z"/>',
+  photo: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="M21 16l-5-5-8 8"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+  today: '<rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+  trophy: '<path d="M7 4h10v4a5 5 0 0 1-10 0z"/><path d="M7 6H4a3 3 0 0 0 3 4M17 6h3a3 3 0 0 1-3 4M12 13v4M8 21h8M9 17h6"/>',
+  refresh: '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v5h-5"/>',
+  gauge: '<path d="M4 16a8 8 0 1 1 16 0"/><path d="M12 16l4-5"/>',
+  fuel: '<path d="M4 21V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v16M3 21h12M14 9h2a2 2 0 0 1 2 2v5a1.5 1.5 0 0 0 3 0V8l-3-3M7 7h4"/>',
+  box: '<path d="M3 8l9-5 9 5v8l-9 5-9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  alert: '<path d="M12 3l9.5 17h-19z"/><path d="M12 10v4M12 17.5v.01"/>',
+  nosignal: '<path d="M2 8.5a15 15 0 0 1 20 0M5.5 12a10 10 0 0 1 13 0M9 15.5a5 5 0 0 1 6 0"/><path d="M3 3l18 18"/>',
+  upload: '<path d="M12 16V5M7 10l5-5 5 5M5 19h14"/>',
+  chevL: '<path d="M15 6l-6 6 6 6"/>',
+  chevR: '<path d="M9 6l6 6-6 6"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12z"/><path d="M8.5 11h7M8.5 14h4"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  bolt: '<path d="M13 2L4 14h7l-1 8 9-12h-7z"/>',
+  star: '<path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/>',
+  auto: '<circle cx="12" cy="12" r="9"/><path d="M12 3v18" /><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+  inbox: '<path d="M3 13h5l1.5 3h5L16 13h5"/><path d="M5 5h14l2 8v6H3v-6z"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+};
+function icon(name, cls, fill) {
+  return `<svg class="ic${cls ? ' ' + cls : ''}" viewBox="0 0 24 24" fill="${fill || 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] || ''}</svg>`;
+}
+function hexA(hex, a) {
+  const n = parseInt(String(hex).replace('#', ''), 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+function ring(done, total, color, size) {
+  size = size || 40;
+  const r = size / 2 - 4;
+  const c = 2 * Math.PI * r;
+  const f = total ? Math.min(1, done / total) : 0;
+  return `<svg class="ring" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${done} of ${total} done">
+    <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="${hexA(color, 0.2)}" stroke-width="4"/>
+    ${f ? `<circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="${color}" stroke-width="4" stroke-linecap="round" stroke-dasharray="${(c * f).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 ${size / 2} ${size / 2})"/>` : ''}
+    <text x="${size / 2}" y="${size / 2 + 4}" text-anchor="middle">${done}/${total}</text></svg>`;
+}
+
+/* ---------- Accessibility: screen readers and large text ---------- */
+/*
+ * Runs after every screen change: ties each field label to its box, names each group of choice chips,
+ * marks chips as pressed or not, and announces error lists. Keeps the markup in the screens simple.
+ */
+let A11Y_UID = 0;
+function a11yPass(root) {
+  (root || app).querySelectorAll('label.lbl').forEach((lab) => {
+    const next = lab.nextElementSibling;
+    if (!next) return;
+    if (lab.htmlFor || next.hasAttribute('aria-labelledby')) return;
+    const field = /^(INPUT|SELECT|TEXTAREA)$/.test(next.tagName) ? next : next.classList.contains('timerow') ? next.querySelector('input, select, textarea') : null;
+    if (field && field.id) { lab.htmlFor = field.id; return; }
+    if (next.classList.contains('chips') || next.classList.contains('camrow')) {
+      if (!lab.id) lab.id = 'lbl' + (++A11Y_UID);
+      next.setAttribute('role', 'group');
+      next.setAttribute('aria-labelledby', lab.id);
+    }
+  });
+  (root || app).querySelectorAll('.chips:not([role])').forEach((g) => {
+    const h = g.previousElementSibling;
+    g.setAttribute('role', 'group');
+    if (h && /^H[1-6]$/.test(h.tagName)) { if (!h.id) h.id = 'lbl' + (++A11Y_UID); g.setAttribute('aria-labelledby', h.id); }
+    else g.setAttribute('aria-label', 'Choices');
+  });
+  (root || app).querySelectorAll('.chip').forEach(syncPressed);
+  (root || app).querySelectorAll('.errs').forEach((e) => { if (!e.getAttribute('role')) e.setAttribute('role', 'alert'); });
+  (root || app).querySelectorAll('.camera input').forEach((i) => { if (!i.getAttribute('aria-label')) i.setAttribute('aria-label', i.closest('.camera').textContent.trim()); });
+}
+function syncPressed(c) {
+  if (c.tagName !== 'BUTTON' && !c.getAttribute('role')) c.setAttribute('role', 'button');
+  const on = c.classList.contains('on') ? 'true' : 'false';
+  if (c.getAttribute('aria-pressed') !== on) c.setAttribute('aria-pressed', on);
+}
+let A11Y_RAF = 0;
+new MutationObserver((list) => {
+  list.forEach((m) => { if (m.type === 'attributes' && m.target.classList && m.target.classList.contains('chip')) syncPressed(m.target); });
+  if (list.some((m) => m.type === 'childList') && !A11Y_RAF) A11Y_RAF = requestAnimationFrame(() => { A11Y_RAF = 0; a11yPass(); });
+}).observe(app, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+
+/* ---------- Phone back button ---------- */
+/*
+ * Apps Script runs the app inside a frame, so it uses google.script.history. While the app is on any screen
+ * other than Today, one extra history entry sits on top. The phone's back button/gesture uses it up, and the
+ * app goes up one level the same way the on-screen back button would, then adds the entry again if it's
+ * still not on Today. On Today there is no extra entry, so back closes the app as usual.
+ */
+let BACK_ARMED = false;
+/* WEB = the app loaded from the home-screen site (GitHub) instead of inside Google's frame: it uses the browser's own
+   history, and talks to the server through the data API (doPost) instead of google.script.run. */
+const WEB = !(window.google && window.google.script && window.google.script.run);
+const WEB_HIST = {
+  push(st) { history.pushState(st, ''); },
+  replace(st) { history.replaceState(st, ''); },
+  setChangeHandler(fn) { window.addEventListener('popstate', () => fn()); },
+};
+function hist() {
+  if (WEB) return window.history && history.pushState ? WEB_HIST : null;
+  try { return (window.google && google.script && google.script.history) || null; } catch (e) { return null; }
+}
+function armBack() {
+  const h = hist();
+  if (!h || BACK_ARMED) return;
+  try { h.push({ ace: 'up' }); BACK_ARMED = true; } catch (e) { /* no history in this browser */ }
+}
+function goUp() {
+  if (typeof CAM !== 'undefined' && CAM) { closeCam(); armBack(); return; } /* Android back closes the camera first */
+  if (typeof MV !== 'undefined' && MV) { mvClose(); armBack(); return; } /* and a video or photo preview */
+  if (typeof PH_VIEW !== 'undefined' && PH_VIEW) { phClose(); armBack(); return; }
+  const sheets = document.querySelectorAll('.sheetwrap');
+  if (sheets.length) {
+    const w = sheets[sheets.length - 1];
+    const c = w.querySelector('.cancel, [data-r="0"]');
+    if (c) c.click(); else w.click();
+    armBack();
+    return;
+  }
+  if ($('#topbar').classList.contains('pushed')) { $('#topbar .back').click(); return; }
+  if (VIEW !== 'list' && VIEW !== 'pin' && VIEW !== '') { const home = $('#tabbar [data-act="home"]'); if (home) home.click(); else loadJobs(); }
+}
+(function () {
+  const h = hist();
+  if (!h) return;
+  try {
+    h.replace({ ace: 'home' });
+    h.setChangeHandler(function () { BACK_ARMED = false; goUp(); });
+  } catch (e) { /* older browsers: the back button closes the app */ }
+})();
+
+/* ---------- Chrome: tab bar, top bar, theme ---------- */
+function setChrome(view, title) {
+  try { markOpenForm(view); } catch (e) {}
+  if (view !== 'list' && view !== 'pin') armBack();
+  const pushed = view === 'pullsheet' || view === 'jobsum' || view === 'sign' || view === 'corder' || view === 'coradd' || view === 'corup' || view === 'corsign' || view === 'psadd' || view === 'form' || view === 'truck' || view === 'runback' || view === 'rbadd' || view === 'checkout' || view === 'mgrnotdone' || view === 'mgrfix' || view === 'mgrreview' || view === 'mgraccounts' || view === 'mgrcheckouts' || view === 'mgrdamage' || view === 'mgrmedia' || view === 'mgrrb' || view === 'mgrmaps' || view === 'mgrpart' || view === 'mgrrep' || view === 'profile' || view === 'mgrcrew' || view === 'mgrcrewp' || view === 'mgrmoney';
+  const bl = $('#backLbl');
+  if (bl) bl.textContent = (view === 'mgrfix' || view === 'mgrreview' || view === 'mgraccounts' || view === 'mgrnotdone' || view === 'mgrcheckouts' || view === 'mgrdamage' || view === 'mgrmedia' || view === 'mgrrb' || view === 'mgrpart' || view === 'mgrmaps' || view === 'mgrcrew') ? (fixOnly() ? 'Today' : 'Operations') : view === 'mgrcrewp' ? 'Crew' : /^cor(der|add|up|sign)$/.test(view) ? 'Shop' : view === 'mgrmoney' ? (can('sales') ? 'Owner' : 'Operations') : (EDIT && view === 'form') ? (EDIT.from === 'review' ? 'Review' : EDIT.from === 'rep' ? 'Job report' : EDIT.from === 'dash' ? 'Manager' : EDIT.from === 'jobs' ? 'Today' : 'Fix reports') : 'Today';
+  const tabs = ['list', 'calendar', 'tasks', 'scores', 'manager', 'mgrlogin', 'settings', 'me', 'mgrassist'].indexOf(view) !== -1;
+  $('#topbar').classList.toggle('pushed', pushed);
+  $('#htitle').textContent = pushed ? (title || '') : '';
+  document.body.classList.toggle('notabs', !tabs);
+  app.classList.toggle('push', pushed);
+  const tv = view === 'mgrcrewp' ? 'mgrcrew' : view === 'manager' && NAV_OWNER && MGR_MODE !== 'ops' && window.matchMedia('(min-width: 900px)').matches ? (MGR_MODE === 'sales' ? 'sales' : 'business') : view;
+  document.querySelectorAll('#tabbar button').forEach((b) => {
+    const on = b.dataset.tab === tv || (view === 'mgrlogin' && b.dataset.tab === 'manager');
+    b.classList.toggle('on', on);
+    if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  document.documentElement.style.setProperty('--hh', $('#topbar').offsetHeight + 'px');
+}
+let THEME = 'auto';
+try { THEME = localStorage.getItem('twTheme') || 'auto'; } catch (e) {}
+function applyTheme() {
+  if (THEME === 'auto') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', THEME);
+  const btn = $('#themeBtn');
+  if (btn) btn.innerHTML = icon(THEME === 'dark' ? 'moon' : THEME === 'light' ? 'sun' : 'auto');
+}
+function cycleTheme() {
+  THEME = THEME === 'auto' ? 'dark' : THEME === 'dark' ? 'light' : 'auto';
+  try { localStorage.setItem('twTheme', THEME); } catch (e) {}
+  applyTheme();
+  toast(THEME === 'auto' ? 'Appearance: matches your phone' : THEME === 'dark' ? 'Appearance: dark' : 'Appearance: light', true);
+}
+
+/** Native-style confirm sheet. Resolves true when the action button is tapped. */
+function ask(title, message, actionLabel, danger) {
+  return new Promise((resolve) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'sheetwrap';
+    wrap.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <div class="grp"><div class="msg"><b>${esc(title)}</b>${message ? `<span>${esc(message)}</span>` : ''}</div>
+        <button class="${danger ? 'danger' : ''}" data-r="1">${esc(actionLabel || 'OK')}</button></div>
+      <button class="cancel" data-r="0">${danger && VIEW !== 'mgrfix' ? 'Keep editing' : 'Cancel'}</button></div>`;
+    const back = document.activeElement;
+    const done = (v) => {
+      wrap.classList.remove('show');
+      setTimeout(() => wrap.remove(), 300);
+      if (back && back.focus && document.contains(back)) { try { back.focus({ preventScroll: true }); } catch (e) {} }
+      resolve(v);
+    };
+    wrap.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-r]');
+      if (b) { e.stopPropagation(); done(b.dataset.r === '1'); } else if (e.target === wrap) done(false);
+    });
+    wrap.addEventListener('keydown', (e) => { if (e.key === 'Escape') done(false); });
+    document.body.appendChild(wrap);
+    requestAnimationFrame(() => { wrap.classList.add('show'); const c = wrap.querySelector('button.cancel'); if (c) c.focus({ preventScroll: true }); });
+  });
+}
+
+function call(fn, ...args) {
+  if (WEB) return apiCall(fn, args);
+  return new Promise((resolve, reject) => {
+    google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
+  });
+}
+/* The data API: one POST per call. Sent as plain text so the browser doesn't need to ask Google first (no preflight).
+   Anything that isn't a clean answer from the server counts as a network problem, so the offline queue retries it. */
+async function apiCall(fn, args) {
+  let r;
+  try {
+    r = await fetch(window.TW_API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ fn, args }), cache: 'no-store', redirect: 'follow' });
+  } catch (e) { throw new Error('Network error: ' + ((e && e.message) || e)); }
+  if (!r.ok) throw new Error('Network error: the server answered ' + r.status);
+  let d;
+  try { d = await r.json(); } catch (e) { throw new Error('Network error: the server didn’t answer properly'); }
+  if (!d || d.ok !== true) throw new Error((d && d.error) || 'Something went wrong. Try again.');
+  return d.v === undefined ? null : d.v;
+}
+/* Fire and forget (error reports). */
+function callQuiet(fn, ...args) { try { call(fn, ...args).catch(() => {}); } catch (e) {} }
+
+/** Grey placeholders shaped like the screen that is loading, so nothing jumps when the data arrives. */
+function loading(msg, shape) {
+  const sk = (cls, style) => `<div class="sk ${cls || ''}"${style ? ` style="${style}"` : ''}></div>`;
+  const title = (w) => `<div class="ltitle">${sk('h1', `width:${w || '55%'}`)}${sk('s', 'width:42%')}</div>`;
+  const rows = (n, lead) => `<div class="card skcard">${Array.from({ length: n }, (_, i) => `<div class="skrow">${sk(lead)}<div class="skcol">${sk('t', `width:${[62, 48, 70, 55, 66, 44, 58][i % 7]}%`)}${sk('s', 'width:38%')}</div></div>`).join('')}</div>`;
+  const veh = () => `<div class="card"><div class="skrow flat">${sk('sq')}<div class="skcol">${sk('t', 'width:46%')}${sk('s', 'width:64%')}</div></div>${sk('b')}${sk('btn')}</div>`;
+  const section = (n) => `<div class="card">${sk('t', 'width:40%')}${Array.from({ length: n }, () => sk('field')).join('')}</div>`;
+  let h;
+  if (shape === 'list') h = title('48%') + sk('skseg') + `<div class="skchips">${sk('skpill')}${sk('skpill')}${sk('skpill')}</div>` + sk('stats') + veh() + veh();
+  else if (shape === 'calendar') h = title('52%') + rows(7, 'sq');
+  else if (shape === 'scores') h = title('40%') + rows(6, 'av');
+  else if (shape === 'manager') h = title('50%') + sk('skseg') + `<div class="kpis">${sk('skkpi')}${sk('skkpi')}${sk('skkpi')}${sk('skkpi')}</div>` + `<div class="card">${sk('t', 'width:35%')}${sk('skchart')}</div>`;
+  else if (shape === 'form') h = '<div style="height:16px"></div>' + `<div class="card">${sk('s', 'width:35%')}${sk('h2', 'width:70%')}${sk('s', 'width:50%')}${sk('t', 'width:80%')}</div>` + section(2) + section(3);
+  else if (shape === 'day') h = '<div style="height:16px"></div>' + sk('skseg') + veh() + veh();
+  else h = `<div class="card">${sk('l', 'width:45%')}${sk('s')}${sk('b')}${sk('b')}</div>`;
+  app.innerHTML = `<div class="sr" role="status">${esc(msg || 'Loading…')}</div>${h}`;
+}
+
+function toast(msg, plain) {
+  const t = document.createElement('div');
+  t.className = 'toast';
+  t.setAttribute('role', 'status');
+  const offline = /^No signal/.test(msg);
+  const text = String(msg).replace(/^✓\s*/, '');
+  t.innerHTML = (plain ? '' : icon(offline ? 'nosignal' : 'check')) + `<span>${esc(text)}</span>`;
+  if (offline) t.querySelector('.ic').style.color = '#FFCC66';
+  document.body.appendChild(t);
+  requestAnimationFrame(() => t.classList.add('show'));
+  setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, 2600);
+}
+
+/* ---------- Phone errors: sent to the App Errors tab so problems can be fixed without asking the crew ---------- */
+const ERR_SENT = {};
+let ERR_COUNT = 0;
+function reportError(kind, msg, stack) {
+  try {
+    const m = String(msg || '').slice(0, 500);
+    if (!m || ERR_SENT[kind + m] || ERR_COUNT >= 15) return;
+    ERR_SENT[kind + m] = 1;
+    ERR_COUNT++;
+    const e = { kind, msg: m, stack: String(stack || '').slice(0, 1500), view: VIEW, device: deviceId(), who: SIGNED || ME || '',
+      ua: navigator.userAgent.slice(0, 200), online: navigator.onLine !== false, at: Date.now() };
+    if (isOffline()) { const q = read('twErrQ', []); if (q.length < 10) { q.push(e); save('twErrQ', q); } return; }
+    callQuiet('logClientError', PIN, e);
+  } catch (x) { /* never let error reporting cause an error */ }
+}
+function flushErrors() {
+  const q = read('twErrQ', []);
+  if (!q.length || isOffline()) return;
+  save('twErrQ', []);
+  q.forEach((e) => callQuiet('logClientError', PIN, e));
+}
+window.addEventListener('error', (ev) => reportError('crash', ev.message, (ev.error && ev.error.stack) || (ev.filename ? ev.filename + ':' + ev.lineno + ':' + ev.colno : '')));
+window.addEventListener('unhandledrejection', (ev) => {
+  const r = ev.reason;
+  if (isNetErr(r)) return;
+  reportError('promise', (r && r.message) || r, r && r.stack);
+});
+window.addEventListener('online', () => setTimeout(flushErrors, 3000));
+setTimeout(flushErrors, 8000);
+
+function handleErr(err) {
+  const msg = (err && err.message) || String(err);
+  if (!isNetErr(err) && msg.indexOf('PIN') === -1) reportError('server', msg, err && err.stack);
+  if (msg.indexOf('PIN') !== -1) { if (String(PIN).indexOf('A.') === 0) reportError('signin', 'Sign-in ended by the server (see the signin row from the server for why) · view ' + VIEW); if (/^\d{3,8}$/.test(String(PIN))) save('twOldCrew', String(PIN)); PIN = ''; pushPost({ type: 'keep', tok: '' }); try { localStorage.removeItem('twCrewPin'); } catch (e) {} showPin(SIGNED ? 'Your sign-in ended. Sign in again to keep going.' : 'Please sign in.'); return; }
+  setChrome('error');
+  app.innerHTML = `<div style="height:20px"></div><div class="card center"><div class="empty">${icon('alert')}</div><h3>Something went wrong</h3><p class="muted">${esc(msg)}</p>
+    <button class="big" data-act="jobs">Back to jobs</button></div>`;
+}
+
+/* ---------- PIN ---------- */
+let SIGNED = '';
+try { SIGNED = localStorage.getItem('twSigned') || ''; } catch (e) {}
+let SIGN_PERSONAL = false;
+try { SIGN_PERSONAL = localStorage.getItem('twSignMode') === 'personal'; } catch (e) {}
+function deviceId() {
+  let id = '';
+  try { id = localStorage.getItem('twDevice') || ''; if (!id) { id = newId(); localStorage.setItem('twDevice', id); } } catch (e) {}
+  return id;
+}
+/*
+ * Sign-in. Two kinds, decided by the server (Settings tab):
+ *   - shared: one crew PIN for everyone (the original way).
+ *   - accounts: pick your name and type your own 6-digit PIN; managers and owners use an email code.
+ * The token the server returns replaces the PIN on every call, so the rest of the app doesn't care which.
+ */
+let ROLE = '';
+try { ROLE = localStorage.getItem('twRole') || ''; } catch (e) {}
+let SIGN_ACCOUNTS = false;
+try { SIGN_ACCOUNTS = localStorage.getItem('twSignMode') === 'accounts'; } catch (e) {}
+let SIGN_STEP = { step: 'names' }; // names | pin | email | code
+/* "Keep me signed in on this phone": remembered per phone, off until someone ticks it (shared phones sign out at 4 AM). */
+let KEEP = false;
+try { KEEP = localStorage.getItem('twKeep') === '1'; } catch (e) {}
+function keepBox(mgr) {
+  return `<label class="keepme"><input type="checkbox" id="keepMe" ${KEEP ? 'checked' : ''}><span><b>Keep me signed in on this phone</b><small>${mgr ? 'Only on a phone that’s yours. Stays signed in for 90 days instead of 30.' : 'Only on a phone that’s yours. Otherwise you’re signed out at 4 AM.'}</small></span></label>`;
+}
+document.addEventListener('change', (e) => {
+  if (!e.target || e.target.id !== 'keepMe') return;
+  KEEP = e.target.checked;
+  try { localStorage.setItem('twKeep', KEEP ? '1' : '0'); } catch (x) {}
+});
+/* A kept sign-in renews itself in the background (at most once a day) so a phone in use never gets signed out. */
+function renewKeep() {
+  if (!PIN || String(PIN).indexOf('A.') !== 0 || isOffline()) return;
+  let kept = false, last = 0;
+  try { kept = localStorage.getItem('twKept') === '1'; last = Number(localStorage.getItem('twRenewAt') || 0); } catch (e) {}
+  if (!kept || Date.now() - last < 86400000) return;
+  const was = PIN;
+  call('renewSignIn', PIN).then((r) => {
+    try { localStorage.setItem('twRenewAt', String(Date.now())); } catch (e) {}
+    if (r && r.ok && r.token && PIN === was && typeof myNewToken === 'function') myNewToken(r);
+  }).catch(() => {});
+}
+const RANK = { Crew: 1, Lead: 2, Supervisor: 2.5, 'Sales Lead': 2.6, 'Sales Manager': 2.8, Manager: 3, Owner: 4 };
+/** Office positions sign in with an email code: sales, managers and owners. */
+function isOfficeRole(r) { return (RANK[r] || 0) >= 3 || r === 'Sales Lead' || r === 'Sales Manager'; }
+/* What this person may open (from the server; the Owner sets it in App settings > Positions and access). Until it
+   arrives, a best guess from the position so screens don't flash in and out. The server checks every call anyway. */
+let ACCESS = null;
+try { ACCESS = JSON.parse(localStorage.getItem('twAccess') || 'null'); } catch (e) { ACCESS = null; }
+const ACCESS_GUESS = { pullsheets: 3, ops: 2.5, review: 2.5, fixown: 2, fixall: 3, checkout: 2.5, damage: 3, runbacks: 3, rblist: 2.5, rblog: 2.5, media: 2.5, profiles: 2.5, crewmgr: 3, starttimes: 3, sitemaps: 2.5, siteundo: 4, participation: 3, decorprep: 9, tasks: 2.5, scores: 2.5, scoreadj: 3, upload: 3, sales: 4, refunds: 3, assistant: 4, settings: 4, accounts: 4 };
+function can(id) {
+  if (ACCESS && ACCESS.role === ROLE && typeof ACCESS[id] === 'boolean') return ACCESS[id];
+  if (!ROLE && MGR_PIN) return id !== 'sales' && id !== 'settings' && id !== 'accounts' ? true : NAV_OWNER; // shared manager / owner PIN
+  if (SALES_GUESS[ROLE]) return SALES_GUESS[ROLE].indexOf(id) !== -1; // sales positions aren't a step on the crew ladder
+  return roleRank() >= (ACCESS_GUESS[id] || 9);
+}
+const SALES_GUESS = { 'Sales Lead': ['rblog', 'rblist', 'refunds', 'damage', 'sales', 'sitemaps', 'media', 'pullsheets'],
+  'Sales Manager': ['rblog', 'rblist', 'refunds', 'damage', 'sales', 'sitemaps', 'media', 'pullsheets', 'runbacks'] };
+async function loadAccess() {
+  if (!MGR_PIN) { ACCESS = null; return; }
+  try {
+    const a = await callT('getMyAccess', 20000, MGR_PIN);
+    if (a && a.role) { ACCESS = a; try { localStorage.setItem('twAccess', JSON.stringify(a)); } catch (e) {} applyRole(true); }
+  } catch (e) { /* keep the last copy */ }
+}
+/** Only fix reports (no Operations page): Leads by default. */
+function fixOnly() { return !!MGR_PIN && !can('ops') && !can('sales'); }
+function roleRank() { return RANK[ROLE] || 0; }
+
+function showPin(error) {
+  $('#refreshBtn').hidden = true;
+  VIEW = 'pin';
+  setChrome('pin');
+  drawSignIn(error);
+  if (!isOffline()) {
+    call('signInMode').then((m) => {
+      const mode = m && m.accounts ? 'accounts' : m && m.personal ? 'personal' : 'shared';
+      const was = SIGN_ACCOUNTS + '|' + SIGN_PERSONAL;
+      SIGN_ACCOUNTS = mode === 'accounts';
+      SIGN_PERSONAL = mode === 'personal';
+      try { localStorage.setItem('twSignMode', mode); } catch (e) {}
+      if (was !== SIGN_ACCOUNTS + '|' + SIGN_PERSONAL && VIEW === 'pin') drawSignIn(error);
+      if (SIGN_ACCOUNTS && VIEW === 'pin' && SIGN_STEP.step === 'names' && SIGN_STEP.list) loadSignNames(error);
+    }).catch(() => {});
+  }
+}
+
+/* The Tentwell spade-and-tent mark (same as the website logo), drawn in the text colour so it works in light and dark. */
+const TW_MARK = '<svg class="twmark" aria-hidden="true" viewBox="0 0 100 112" fill="currentColor"><path d="M50 8 L94 92 H6 Z M50 34 L30 92 H70 Z" fill-rule="evenodd"/><rect x="6" y="96" width="88" height="8" rx="4"/></svg>';
+function drawSignIn(error) {
+  const head = `<div class="signbrand" role="img" aria-label="Tentwell Event Rentals">${TW_MARK}<div class="word">TENTWELL EVENT RENTALS</div><div class="sub">CREW APP</div></div>
+    <div class="ltitle"><h1>Sign in</h1></div>`;
+  const err = error ? `<div class="errs">${esc(error)}</div>` : '';
+  const st = SIGN_STEP;
+  if (st.step === 'pin') {
+    app.innerHTML = head + `<div class="card">
+      <button class="linkbtn" data-act="signback" style="margin:0 0 6px;width:auto;padding:0">‹ Not ${esc(st.label)}?</button>
+      <h2>Hi ${esc(st.label.split(' ')[0])}</h2><p class="muted">Type your 6-digit PIN. Everything you send today is signed with your name.</p>
+      ${err}<label class="lbl" for="pin">Your PIN</label>
+      <input type="password" inputmode="numeric" id="pin" autocomplete="off" maxlength="6" class="pinbox">
+      ${keepBox(st.mgr)}<button class="big" data-act="pin">Sign in</button>
+      ${st.mgr ? `<button class="linkbtn" data-act="codeinstead">Forgot it? Send me a code instead</button>` : `<p class="muted" style="font-size:13px;margin-top:12px">Forgot it? Ask the office for a new PIN.</p>`}</div>`;
+    setTimeout(() => { const i = $('#pin'); if (i) i.focus(); }, 50);
+    return;
+  }
+  if (st.step === 'mkpin') {
+    app.innerHTML = head.replace('<h1>Sign in</h1>', '<h1>Make your PIN</h1>') + `<div class="card">
+      <h2>One more step, ${esc(String(SIGNED || '').split(' ')[0])}</h2>
+      <p class="muted">Everyone at Tentwell signs in with their own 6-digit PIN now. Pick 6 digits only you know. Next time: your phone number, then this PIN. If you ever forget it, you can still get a code.</p>
+      ${err}<label class="lbl" for="newPin">Your new PIN</label>
+      <input type="password" inputmode="numeric" id="newPin" autocomplete="new-password" maxlength="6" class="pinbox">
+      <div style="height:10px"></div><label class="lbl" for="newPin2">Type it again</label>
+      <input type="password" inputmode="numeric" id="newPin2" autocomplete="new-password" maxlength="6" class="pinbox">
+      <div style="height:12px"></div><button class="big" data-act="mkpinsave">Save my PIN</button></div>`;
+    setTimeout(() => { const i = $('#newPin'); if (i) i.focus(); }, 50);
+    return;
+  }
+  if (st.step === 'create') {
+    const known = read('twOldCrew', '');
+    app.innerHTML = head + `<div class="card">
+      <button class="linkbtn" data-act="signback" style="margin:0 0 6px;width:auto;padding:0">‹ Not ${esc(st.label)}?</button>
+      <h2>Hi ${esc(st.label.split(' ')[0])}, make your PIN</h2>
+      <p class="muted">Pick 6 digits only you know. You’ll use them to sign in from now on, and everything you send is signed with your name.</p>
+      ${err}${known && !st.askCrew ? '' : `<label class="lbl" for="crewPin">Crew PIN</label>
+      <p class="muted" style="margin:-2px 0 6px;font-size:13px">The one the whole crew used before. Ask your lead if you don’t know it.</p>
+      <input type="password" inputmode="numeric" id="crewPin" autocomplete="off" maxlength="8" class="pinbox"><div style="height:10px"></div>`}
+      <label class="lbl" for="newPin">Your new PIN</label>
+      <input type="password" inputmode="numeric" id="newPin" autocomplete="new-password" maxlength="6" class="pinbox">
+      <div style="height:10px"></div><label class="lbl" for="newPin2">Type it again</label>
+      <input type="password" inputmode="numeric" id="newPin2" autocomplete="new-password" maxlength="6" class="pinbox">
+      ${keepBox()}<button class="big" data-act="makepin">Save my PIN and sign in</button>
+      <p class="muted" style="font-size:13px;margin-top:12px">Not you? Go back and type your own phone number.</p></div>`;
+    setTimeout(() => { const i = $(known && !st.askCrew ? '#newPin' : '#crewPin'); if (i) i.focus(); }, 50);
+    return;
+  }
+  if (st.step === 'email' || st.step === 'code') {
+    app.innerHTML = head + `<div class="card">
+      <button class="linkbtn" data-act="signback" style="margin:0 0 6px;width:auto;padding:0">‹ Back</button>
+      <h2>${st.phone && st.label ? 'Hi ' + esc(st.label.split(' ')[0]) : 'Managers and owners'}</h2>
+      ${st.step === 'email'
+        ? `<p class="muted">We’ll email a 6-digit code to your Tentwell address.</p>${err}
+           <label class="lbl" for="signEmail">Your email</label><input type="email" id="signEmail" autocomplete="email" inputmode="email" value="${esc(st.email || '')}">
+           <div style="height:12px"></div><button class="big" data-act="sendcode">Email me a code</button>`
+        : `<p class="muted">${esc(st.note || 'Check your email for the code.')}</p>${err}
+           <label class="lbl" for="signCode">${st.phone ? 'Your 6-digit code' : 'Code from the email'}</label><input type="tel" inputmode="numeric" id="signCode" autocomplete="one-time-code" maxlength="6" class="pinbox">
+           ${keepBox(!st.phone || st.mgr)}<button class="big" data-act="checkcode">Sign in</button>
+           <button class="linkbtn" data-act="${st.phone ? 'phoneresend' : 'sendcode'}">Send a new code</button>`}
+    </div>`;
+    setTimeout(() => { const i = $(st.step === 'email' ? '#signEmail' : '#signCode'); if (i) i.focus(); }, 50);
+    return;
+  }
+  if (!SIGN_ACCOUNTS) {
+    app.innerHTML = head + `<div class="card">
+      <h2>${SIGN_PERSONAL ? 'Your clock-in PIN' : 'Crew PIN'}</h2>
+      <p class="muted">${SIGN_PERSONAL ? 'Use the same PIN you clock in with. Everything you send today is signed with your name.' : 'Enter the crew PIN once. This phone will remember it.'}</p>
+      ${err}<label class="lbl" for="pin">PIN</label><input type="password" inputmode="numeric" id="pin" autocomplete="off" maxlength="8">
+      <div style="height:12px"></div><button class="big" data-act="pin">Sign in</button></div>`;
+    return;
+  }
+  const last = read('twLastSign', null);
+  if (!st.list) {
+    app.innerHTML = head + `<div class="card">
+      <h2>Your phone number</h2><p class="muted">Type the cell number the office has for you.</p>${err}
+      ${last ? `<button class="big" data-act="pickname" data-id="${esc(last.id)}" data-label="${esc(last.label)}">Continue as ${esc(last.label)}</button><div style="height:14px"></div>` : ''}
+      <label class="lbl" for="signPhone">Phone number</label>
+      <input type="tel" id="signPhone" inputmode="tel" autocomplete="tel-national" placeholder="(555) 555-0123" maxlength="16" class="pinbox" value="${esc(st.phone || '')}">
+      <div style="height:12px"></div><button class="big${last ? ' tint' : ''}" data-act="phonego">Next</button>
+      ${keepBox()}
+    </div>
+    <button class="linkbtn" data-act="signlist" style="margin-top:4px">Number not on file? Pick your name instead</button>`;
+    if (!last) setTimeout(() => { const i = $('#signPhone'); if (i) i.focus(); }, 50);
+    return;
+  }
+  const names = st.names || read('twSignNames', []);
+  const q = (st.q || '').toLowerCase();
+  const shown = names.filter((n) => !q || n.label.toLowerCase().indexOf(q) !== -1);
+  app.innerHTML = head + `<div class="card">
+    <button class="linkbtn" data-act="signback" style="margin:0 0 6px;width:auto;padding:0">‹ Use my phone number</button>
+    <h2>Who’s signing in?</h2>${err}
+    ${last && names.some((n) => n.id === last.id) ? `<button class="big" data-act="pickname" data-id="${esc(last.id)}" data-label="${esc(last.label)}">Continue as ${esc(last.label)}</button><div style="height:10px"></div>` : ''}
+    ${names.length > 12 ? `<label class="lbl" for="nameFind">Find your name</label><input type="search" id="nameFind" value="${esc(st.q || '')}" autocomplete="off"><div style="height:10px"></div>` : ''}
+    <div class="namegrid">${shown.map((n) => `<button class="namebtn${n.setup ? ' setup' : ''}" data-act="pickname" data-id="${esc(n.id)}" data-label="${esc(n.label)}"${n.setup ? ' data-setup="1"' : ''}>${esc(n.label)}${n.setup ? '<small>New · make a PIN</small>' : ''}</button>`).join('') ||
+      `<p class="muted">${names.length ? 'No name matches.' : st.loading ? 'Loading names…' : 'No accounts yet. Ask the office.'}</p>`}</div>
+  </div>
+  <button class="linkbtn" data-act="signmgr" style="margin-top:4px">Manager or owner? Sign in with your email</button>`;
+}
+
+async function loadSignNames(error) {
+  SIGN_STEP = Object.assign({}, SIGN_STEP, { loading: !read('twSignNames', []).length });
+  try {
+    const names = await callT('getSignInNames', 15000);
+    save('twSignNames', names || []);
+    if (VIEW === 'pin' && SIGN_STEP.step === 'names' && SIGN_STEP.list) { SIGN_STEP = { step: 'names', list: true, names: names || [], q: SIGN_STEP.q }; drawSignIn(error); }
+  } catch (e) { if (VIEW === 'pin' && SIGN_STEP.step === 'names' && SIGN_STEP.list) drawSignIn(isNetErr(e) ? 'No signal. Names will show when you’re connected.' : error); }
+}
+
+/* ---------- Push notifications: talks to the home-screen app (your-username.github.io/tentwell-crew), which runs OneSignal ----------
+   PUSH_HOST is null when the app isn't opened from the home-screen app (no notifications there). */
+let PUSH_HOST = null, PUSH_USER = null;
+function pushPost(m) { try { if (window.top && window.top !== window) window.top.postMessage(Object.assign({ ace: 1 }, m), '*'); } catch (e) {} }
+/* "Keep me signed in" is also saved by the home-screen app itself. Google gives the page inside it a new web address
+   after some updates, and the phone's storage for the old address is left behind, so the sign-in would be lost.
+   The home-screen app's own storage stays put, and hands the sign-in back when the page asks. */
+function hostKeep() {
+  let kept = false;
+  try { kept = localStorage.getItem('twKept') === '1'; } catch (e) {}
+  if (!kept && PIN) { try { kept = !!KEEP_FROM_HOST; } catch (e) {} }
+  pushPost(kept && PIN && String(PIN).indexOf('A.') === 0 ? { type: 'keep', tok: PIN, name: SIGNED, role: ROLE } : { type: 'keep', tok: '' });
+}
+let KEEP_FROM_HOST = false;
+function askHostKeep(ms) {
+  if (!(window.top && window.top !== window)) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let done = false;
+    const fin = (v) => { if (done) return; done = true; window.removeEventListener('message', on); resolve(v); };
+    const on = (e) => {
+      const d = e.data;
+      if (!d || d.ace !== 1 || d.type !== 'keep' || !/^https:\/\/[\w-]+\.github\.io$/.test(String(e.origin))) return;
+      if (!d.tok || String(d.tok).indexOf('A.') !== 0 || PIN) { fin(false); return; }
+      PIN = d.tok; SIGNED = d.name || ''; ROLE = d.role || ''; KEEP_FROM_HOST = true;
+      try { localStorage.setItem('twCrewPin', PIN); localStorage.setItem('twSigned', SIGNED); localStorage.setItem('twRole', ROLE); localStorage.setItem('twKept', '1'); localStorage.setItem('twSignMode', 'accounts'); } catch (x) {}
+      SIGN_ACCOUNTS = true;
+      if (SIGNED) { ME = SIGNED; try { localStorage.setItem('twMe', ME); } catch (x) {} }
+      try { applyRole(); } catch (x) {}
+      fin(true);
+    };
+    window.addEventListener('message', on);
+    pushPost({ type: 'keepReq' });
+    setTimeout(() => fin(false), ms || 1500);
+  });
+}
+function pushUser(info) {
+  if (info) PUSH_USER = info;
+  if (PUSH_USER && PUSH_HOST && PUSH_HOST.perm === 'granted') pushPost({ type: 'user', app: PUSH_USER.app, id: PUSH_USER.id });
+  if (PUSH_USER) maybeAskPush(PUSH_HOST ? 2500 : 5000); // no word from the home-screen app yet: give it a moment
+}
+window.addEventListener('message', (e) => {
+  const d = e.data;
+  if (!d || d.ace !== 1 || d.type !== 'host' || String(e.origin).indexOf('https:') !== 0 || !/\.github\.io$/.test(String(e.origin))) return;
+  const first = !PUSH_HOST;
+  PUSH_HOST = d;
+  if (first) pushUser();
+  else if (PUSH_USER && !PUSH_ASKED) maybeAskPush();
+  if (d.msg) toast(d.msg, !d.on);
+  if (VIEW === 'me' && typeof renderMe === 'function') renderMe();
+});
+pushPost({ type: 'hello' });
+
+/* Asks each person to turn on notifications when they open the app (not on the sign-in screen). "Not now" waits a day.
+   Phones that can't get them yet (opened from a plain link, or an iPhone outside the home-screen icon) and phones that
+   blocked them get a one-time how-to, repeated weekly. The real "Allow" prompt is the phone's own: the home-screen app
+   asks for it the moment they tap Turn on (and shows its own Allow button if the phone needs a second tap). */
+let PUSH_ASKED = false, PUSH_ASK_T = 0;
+function pushAskLater(kind, ms) { try { localStorage.setItem('twPushAsk:' + kind, String(Date.now() + ms)); } catch (e) {} }
+function pushAskDue(kind) { try { return Date.now() >= Number(localStorage.getItem('twPushAsk:' + kind) || 0); } catch (e) { return true; } }
+function maybeAskPush(wait) {
+  if (PUSH_ASKED) return;
+  clearTimeout(PUSH_ASK_T);
+  PUSH_ASK_T = setTimeout(pushAskNow, wait == null ? 2500 : wait);
+}
+function pushAskNow() {
+  if (PUSH_ASKED || !PIN || VIEW === 'pin' || !PUSH_USER || isOffline()) return;
+  if (WEB && !(window.TW_WEB && window.TW_WEB.push)) return; // test copy: notifications stay with the current app
+  if (document.querySelector('.sheetwrap, .camwrap, .mview')) { maybeAskPush(4000); return; } // something else is open: try again shortly
+  const H = PUSH_HOST, ios = /iPhone|iPad/.test(navigator.userAgent);
+  let kind = '';
+  if (!H) kind = /Android|iPhone|iPad/.test(navigator.userAgent) ? 'install' : '';
+  else if (H.supported && H.perm === 'granted' && H.on) kind = '';
+  else if (H.supported && H.perm === 'denied') kind = 'blocked';
+  else if (H.supported) kind = 'ask';
+  else if (H.ios && !H.standalone) kind = 'install';
+  if (!kind || !pushAskDue(kind)) return;
+  PUSH_ASKED = true;
+  const T = {
+    ask: ['Turn on notifications?', 'Tentwell Crew will let you know right away when a runback hits your job or your truck still needs a report, time sheet or checkout. Your phone will ask you to allow it.', 'Turn on notifications'],
+    install: ['Get notifications on this phone', ios ? 'Notifications only work from the Tentwell Crew icon on your home screen. In Safari, open the crew link, tap Share, then Add to Home Screen, and open Tentwell Crew from that icon.' : 'Notifications only work from the Tentwell Crew app on your home screen. Open the crew link in Chrome and tap Install, then open Tentwell Crew from that icon.', ''],
+    blocked: ['Notifications are blocked', ios ? 'To get alerts for runbacks and missing steps, open your iPhone’s Settings, tap Notifications, then Tentwell Crew, and turn on Allow Notifications.' : 'To get alerts for runbacks and missing steps, press and hold the Tentwell Crew icon, tap App info, then Notifications, and turn them on.', ''],
+  }[kind];
+  const wrap = document.createElement('div');
+  wrap.className = 'sheetwrap';
+  wrap.innerHTML = `<div class="sheet pushask" role="dialog" aria-modal="true" aria-label="${esc(T[0])}">
+    <div class="grp"><div class="msg"><span class="paic">${icon('bell')}</span><b>${esc(T[0])}</b><span>${esc(T[1])}</span></div>
+      ${T[2] ? `<button data-r="on">${esc(T[2])}</button>` : ''}</div>
+    <button class="cancel" data-r="later">${T[2] ? 'Not now' : 'OK'}</button></div>`;
+  const close = () => { wrap.classList.remove('show'); setTimeout(() => wrap.remove(), 300); };
+  wrap.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-r]');
+    if (!b && e.target !== wrap) return;
+    const r = b ? b.dataset.r : 'later';
+    if (r === 'on') {
+      // Sent inside the tap so the phone lets the home-screen app ask for permission.
+      pushPost({ type: 'on', app: PUSH_USER.app, id: PUSH_USER.id });
+      pushAskLater('ask', 86400000);
+      toast('Tap Allow when your phone asks.');
+    } else pushAskLater(kind, kind === 'ask' ? 86400000 : 7 * 86400000);
+    close();
+  });
+  wrap.addEventListener('keydown', (e) => { if (e.key === 'Escape') { pushAskLater(kind, kind === 'ask' ? 86400000 : 7 * 86400000); close(); } });
+  document.body.appendChild(wrap);
+  requestAnimationFrame(() => { wrap.classList.add('show'); const c = wrap.querySelector('[data-r="on"], button.cancel'); if (c) c.focus({ preventScroll: true }); });
+}
+function signedIn(r) {
+  PIN = r.token;
+  if (r.push) pushUser(r.push);
+  SIGNED = r.name || '';
+  ROLE = r.role || '';
+  try { localStorage.setItem('twCrewPin', PIN); localStorage.setItem('twSigned', SIGNED); localStorage.setItem('twRole', ROLE); localStorage.setItem('twKept', r.keep ? '1' : '0'); localStorage.setItem('twRenewAt', String(Date.now())); } catch (e) {}
+  if (SIGNED) { ME = SIGNED; try { localStorage.setItem('twMe', ME); } catch (e) {} }
+  KEEP_FROM_HOST = false;
+  hostKeep();
+  applyRole();
+  SIGN_STEP = { step: 'names' };
+  $('#refreshBtn').hidden = false;
+  if (r.needPin && String(PIN).indexOf('A.') === 0) { VIEW = 'pin'; SIGN_STEP = { step: 'mkpin' }; drawSignIn(); return; }
+  if (SIGNED) toast(`Signed in as ${SIGNED}`);
+  loadJobs();
+}
+/** Shows the Manager tab for Leads ("Fix"), Managers and Owners when signed in with an account. */
+function applyRole(fromAccess) {
+  const tab = $('#mgrTab');
+  if (!tab) return;
+  if (SIGN_ACCOUNTS || ROLE) {
+    if (roleRank() >= 2) { MGR_PIN = PIN; try { localStorage.setItem('twMgrPin', PIN); } catch (e) {} } else { MGR_PIN = ''; ACCESS = null; try { localStorage.removeItem('twMgrPin'); localStorage.removeItem('twAccess'); } catch (e) {} }
+    const any = roleRank() >= 2 && (can('ops') || can('sales') || can('fixown') || can('fixall'));
+    tab.hidden = !any;
+    const m = $('#mgrTabM'), dd = $('#mgrTabD');
+    if (m) m.textContent = fixOnly() ? 'Fix' : 'Manager';
+    if (dd) dd.textContent = fixOnly() ? 'Fix reports' : 'Operations';
+    if (!fromAccess && MGR_PIN) loadAccess();
+  }
+  updateNav();
+}
+/** The side menu (desktop): Manage group, Business for owners, and who is signed in. */
+let NAV_OWNER = false;
+try { NAV_OWNER = localStorage.getItem('twOwner') === '1'; } catch (e) {}
+function setNavOwner(on) {
+  NAV_OWNER = !!on;
+  try { if (on) localStorage.setItem('twOwner', '1'); else localStorage.removeItem('twOwner'); } catch (e) {}
+  updateNav();
+}
+function updateNav() {
+  const mg = $('#mgrTab');
+  const showMgr = mg && !mg.hidden;
+  const owner = showMgr && (can('sales') || (!ROLE && NAV_OWNER));
+  const g = $('#tgManage'); if (g) g.hidden = !showMgr;
+  const bz = $('#bizTab'); if (bz) bz.hidden = !owner;
+  const sl = $('#salesTab'); if (sl) sl.hidden = !owner;
+  const cw = $('#crewTab'); if (cw) cw.hidden = !(showMgr && can('crewmgr'));
+  const at = $('#asTab'); if (at) at.hidden = !(showMgr && can('assistant'));
+  const admin = showMgr && (can('settings') || (!ROLE && NAV_OWNER));
+  const ga = $('#tgAdmin'); if (ga) ga.hidden = !admin;
+  const st = $('#setTab'); if (st) st.hidden = !admin;
+  const u = $('#tuser');
+  if (u) {
+    const who = SIGNED || ME || '';
+    u.hidden = !who;
+    if (who) u.innerHTML = `<span class="av">${esc(who.split(/\s+/).map((x) => x[0]).join('').slice(0, 2).toUpperCase())}</span><span><b>${esc(who)}</b><small>${esc(ROLE || (MGR_PIN ? 'Manager' : 'Crew'))}</small></span>`;
+  }
+}
+
+async function submitPin() {
+  const val = ($('#pin') || {}).value ? $('#pin').value.trim() : '';
+  if (!val) return;
+  loading('Signing in…');
+  try {
+    const r = SIGN_ACCOUNTS && SIGN_STEP.step === 'pin'
+      ? await callT('signInWithPin', 20000, SIGN_STEP.id, val, deviceId(), KEEP)
+      : await callT('signIn', 20000, val, deviceId());
+    if (!r || !r.ok) { showPin((r && r.message) || 'That PIN didn’t work.'); return; }
+    if (SIGN_ACCOUNTS && SIGN_STEP.id) save('twLastSign', { id: SIGN_STEP.id, label: SIGN_STEP.label });
+    signedIn(r);
+  } catch (e) {
+    showPin(isNetErr(e) ? 'No signal. Try again when you’re connected.' : ((e && e.message) || String(e)));
+  }
+}
+async function makePin() {
+  const crewEl = $('#crewPin');
+  const crew = crewEl ? crewEl.value.trim() : read('twOldCrew', '');
+  const a = ($('#newPin') || {}).value || '', b = ($('#newPin2') || {}).value || '';
+  const st = SIGN_STEP;
+  const again = (msg, extra) => { SIGN_STEP = Object.assign({}, st, extra || {}); drawSignIn(msg); };
+  if (crewEl && !crew) return again('Type the crew PIN first.');
+  if (!/^\d{6}$/.test(a)) return again('Your PIN needs to be 6 digits.');
+  if (a !== b) return again('Those two PINs don’t match. Type them again.');
+  loading('Saving your PIN…');
+  try {
+    const r = await callT('createMyPin', 20000, st.id, crew, a, deviceId(), KEEP);
+    if (!r || !r.ok) {
+      if (r && r.field === 'crew') { try { localStorage.removeItem('twOldCrew'); } catch (e) {} return again(r.message, { askCrew: true }); }
+      if (r && r.field === 'new') return again(r.message);
+      SIGN_STEP = { step: 'names' };
+      showPin((r && r.message) || 'That didn’t work. Ask the office.');
+      return;
+    }
+    try { localStorage.removeItem('twOldCrew'); } catch (e) {}
+    save('twLastSign', { id: st.id, label: st.label });
+    const names = read('twSignNames', []).map((n) => (n.id === st.id ? { id: n.id, label: n.label } : n));
+    save('twSignNames', names);
+    signedIn(r);
+    toast('PIN saved. Use it next time you sign in.');
+  } catch (e) {
+    again(isNetErr(e) ? 'No signal. Try again when you’re connected.' : ((e && e.message) || String(e)));
+  }
+}
+/* Managers and owners who forgot their PIN: a texted or emailed code instead. */
+async function codeInstead() {
+  const st = SIGN_STEP;
+  loading('Sending the code…');
+  try {
+    const r = await callT('sendMyCodeInstead', 20000, st.id, deviceId());
+    if (!r || !r.ok) { SIGN_STEP = st; drawSignIn((r && r.message) || 'Try again.'); return; }
+    SIGN_STEP = { step: 'code', phone: r.phone, note: r.note, label: st.label };
+    drawSignIn();
+  } catch (e) { SIGN_STEP = st; drawSignIn(isNetErr(e) ? 'No signal. Try again when you’re connected.' : ((e && e.message) || String(e))); }
+}
+/* Right after a code sign-in: managers and owners without a PIN make one. */
+async function mkPinSave() {
+  const a = (($('#newPin') || {}).value || '').trim(), b = (($('#newPin2') || {}).value || '').trim();
+  if (!/^\d{6}$/.test(a)) { drawSignIn('Your PIN needs to be 6 digits.'); return; }
+  if (a !== b) { drawSignIn('Those two PINs don’t match. Type them again.'); return; }
+  loading('Saving your PIN…');
+  try {
+    const r = await callT('changeMyPin', 25000, PIN, '', a);
+    if (!r || !r.ok) { SIGN_STEP = { step: 'mkpin' }; drawSignIn((r && r.message) || 'That didn’t work. Try again.'); return; }
+    r.needPin = false;
+    signedIn(r);
+    toast('PIN saved. Next time: your phone number, then this PIN.');
+  } catch (e) { SIGN_STEP = { step: 'mkpin' }; drawSignIn(isNetErr(e) ? 'No signal. Try again when you’re connected.' : ((e && e.message) || String(e))); }
+}
+async function sendCode() {
+  const email = (($('#signEmail') || {}).value || SIGN_STEP.email || '').trim();
+  if (!email) return;
+  loading('Sending the code…');
+  try {
+    const r = await callT('requestEmailCode', 20000, email);
+    if (!r || !r.ok) { SIGN_STEP = { step: 'email', email }; drawSignIn((r && r.message) || 'Try again.'); return; }
+    SIGN_STEP = { step: 'code', email, note: r.message };
+    drawSignIn();
+  } catch (e) { SIGN_STEP = { step: 'email', email }; drawSignIn(isNetErr(e) ? 'No signal. Try again when you’re connected.' : ((e && e.message) || String(e))); }
+}
+/** Step one: phone number. Crew and Leads go on to their PIN (or make one); managers and owners get an emailed code. */
+async function phoneGo() {
+  const phone = (($('#signPhone') || {}).value || '').trim();
+  const digits = phone.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '');
+  if (digits.length !== 10) { SIGN_STEP = { step: 'names', phone }; drawSignIn('Type your 10-digit phone number.'); return; }
+  loading('Finding your account…');
+  try {
+    const r = await callT('findAccountByPhone', 20000, digits, deviceId());
+    if (!r || !r.ok) { SIGN_STEP = { step: 'names', phone }; drawSignIn((r && r.message) || 'That number didn’t work.'); return; }
+    if (r.email) { SIGN_STEP = { step: 'code', phone: digits, note: r.note, label: r.label }; drawSignIn(); return; }
+    SIGN_STEP = { step: r.setup ? 'create' : 'pin', id: r.id, label: r.label, mgr: !!r.mgr };
+    drawSignIn();
+  } catch (e) { SIGN_STEP = { step: 'names', phone }; drawSignIn(isNetErr(e) ? 'No signal. Try again when you’re connected.' : ((e && e.message) || String(e))); }
+}
+async function checkCode() {
+  const code = (($('#signCode') || {}).value || '').trim();
+  if (!code) return;
+  const email = SIGN_STEP.email, phone = SIGN_STEP.phone, note = SIGN_STEP.note;
+  loading('Signing in…');
+  try {
+    const r = phone ? await callT('signInWithPhoneCode', 20000, phone, code, deviceId(), KEEP) : await callT('signInWithEmail', 20000, email, code, deviceId(), KEEP);
+    if (!r || !r.ok) { SIGN_STEP = { step: 'code', email, phone, note: note || 'Check your email for the code.' }; drawSignIn((r && r.message) || 'That code didn’t work.'); return; }
+    signedIn(r);
+  } catch (e) { SIGN_STEP = { step: 'code', email, phone, note }; drawSignIn(isNetErr(e) ? 'No signal. Try again when you’re connected.' : ((e && e.message) || String(e))); }
+}
+function signOut() {
+  pushPost({ type: 'logout' });
+  PUSH_USER = null;
+  PIN = '';
+  SIGNED = '';
+  ROLE = '';
+  MGR_PIN = ''; ACCESS = null;
+  ME = ''; ME_SIGNED = false; ONLY_ME = false;
+  try { ['twCrewPin', 'twSigned', 'twRole', 'twMgrPin', 'twScoresM', 'twMe', 'twMeSigned', 'twOnlyMe', 'twAccess'].forEach((k) => localStorage.removeItem(k)); } catch (e) {}
+  const tab = $('#mgrTab');
+  if (tab) tab.hidden = true;
+  setNavOwner(false);
+  SIGN_STEP = { step: 'names' };
+  showPin();
+}
+/** On start: picks up a role change made by the owner without making anyone sign out. */
+function refreshRole() {
+  if (!PIN || String(PIN).indexOf('A.') !== 0 || isOffline()) return;
+  call('whoAmI', PIN).then((w) => {
+    if (!w) return;
+    if (w.push) pushUser(w.push);
+    if (w.role !== ROLE || w.name !== SIGNED) {
+      ROLE = w.role; SIGNED = w.name;
+      try { localStorage.setItem('twRole', ROLE); localStorage.setItem('twSigned', SIGNED); } catch (e) {}
+      applyRole();
+    }
+  }).catch(() => {});
+}
+
+/* ---------- Scoreboard ---------- */
+/* Managers' copy (everyone's points and details) is saved under its own key so a crew phone never shows it. */
+function scoresKey() { return MGR_PIN || roleRank() >= 3 ? 'twScoresM' : 'twScores'; }
+async function loadScores(quiet) {
+  VIEW = 'scores';
+  const key = scoresKey();
+  const now = quiet ? null : instantCopy(key);
+  if (now) renderScores(now); else if (!quiet) { setChrome('scores'); loading('Loading the scoreboard…', 'scores'); }
+  const q = quiet || !!now;
+  try {
+    if (isOffline()) throw new Error('offline');
+    const d = await callT('getScoreboard', 20000, PIN, MGR_PIN || '');
+    d.savedAt = Date.now();
+    save(d.full ? 'twScoresM' : 'twScores', d);
+    if (!d.full) { try { localStorage.removeItem('twScoresM'); } catch (e) {} }
+    if (VIEW !== 'scores') return;
+    maybeBg(q, () => keepScroll(q, () => renderScores(d)));
+    LAST_LOAD = Date.now();
+  } catch (e) {
+    if (quiet || VIEW !== 'scores') return;
+    if (!isNetErr(e)) { handleErr(e); return; }
+    const c = read(key, null);
+    if (c) { c.fromCache = true; maybeBg(q, () => keepScroll(q, () => renderScores(c))); } else showNoCache();
+  }
+}
+
+function initials(n) { return String(n).trim().slice(0, 2).toUpperCase(); }
+function weekBadge(w) {
+  if (!w) return '';
+  if (w.result === 'clean') return `<span class="wk clean">${icon('clock')}On time this week</span>`;
+  if (w.result === 'warning') return `<span class="wk warning">${icon('clock')}1 warning this week</span>`;
+  return `<span class="wk failed">${icon('clock')}On-time week lost</span>`;
+}
+let SCORE_FILTER = 'all';
+const SCORE_OPEN = new Set();
+function fmtDayKey(k) { const p = String(k).split('-'); const d = new Date(+p[0], +p[1] - 1, +p[2]); return d.toLocaleDateString(undefined, { weekday: 'short', month: 'numeric', day: 'numeric' }); }
+/** Points by category, everything marked off (by day), and credits or voided days. Shown to managers, and to people about themselves. */
+function scoreDetailHtml(p, canFix) {
+  const d = p.detail;
+  if (!d) return '';
+  const bars = d.metrics.filter((m) => m.of).map((m) => {
+    const pct = m.max ? Math.round((m.earned / m.max) * 100) : 0;
+    const bad = m.done < m.of;
+    return `<div class="sd-metric"><div class="sd-top"><span>${esc(m.label)}</span><b>${m.earned} / ${m.max}</b></div>
+      <div class="progress"><i style="width:${pct}%;background:${bad ? 'var(--warn)' : 'var(--ok)'}"></i></div>
+      <div class="sd-sub">${m.done} of ${m.of} done${bad ? ` · each miss costs about ${m.perItem} pts` : ''}</div></div>`;
+  }).join('');
+  const skipped = d.metrics.filter((m) => !m.of).map((m) => m.label);
+  const byDay = {};
+  d.miss.forEach((x, i) => { x._i = i; (byDay[x.d] = byDay[x.d] || []).push(x); });
+  d.notes.forEach((x) => { (byDay[x.d] = byDay[x.d] || []).push(x); });
+  const days = Object.keys(byDay).sort().reverse();
+  const list = days.map((dk) => {
+    const items = byDay[dk];
+    const truck = (items.find((x) => x.v) || {}).v || '';
+    const onlyWeek = items.every((x) => x.k === 'onTime');
+    return `<div class="sd-day"><div class="sd-dayh"><b>${onlyWeek ? 'On time' : esc(fmtDayKey(dk))}</b>${truck ? `<span class="muted"> · ${esc(truck)}</span>` : ''}
+      ${canFix && !onlyWeek ? `<button class="sd-fix" data-act="scorefix" data-date="${esc(dk)}">Open day</button>` : ''}</div>
+      ${items.map((x) => (canFix && !x.type ? sfixItem(p, x) : `<div class="sd-item ${x.type || 'miss'}">${x.type === 'credit' ? icon('check') : x.type === 'void' ? icon('x') : '<span class="sd-dot"></span>'}<span>${esc(x.w)}</span>${canFix && x.row ? `<button class="sd-undo" data-act="sadjundo" data-row="${x.row}">Undo</button>` : ''}</div>`)).join('')}</div>`;
+  }).join('');
+  return `<div class="sd">${canFix ? scoreAdjHtml(p) : ''}${bars}${skipped.length ? `<div class="sd-sub" style="margin:-2px 0 10px">Not counted this month (nothing to do yet): ${esc(skipped.join(', '))}. The other categories scale up to 100.</div>` : ''}
+    <div class="sd-h">${d.miss.length ? `Marked off · ${d.miss.length}` : 'Nothing marked off'}${d.notes.length ? ` · ${d.notes.length} correction${d.notes.length === 1 ? '' : 's'}` : ''}</div>${list}</div>`;
+}
+/** Managers: projected bonus payout, how many are earning one, average score. */
+function scoreSummaryHtml(d) {
+  const rk = d.people.filter((p) => p.ranked && p.score != null);
+  if (!rk.length) return '';
+  const pay = rk.reduce((s, p) => s + (Number(p.bonus) || 0), 0);
+  const earning = rk.filter((p) => Number(p.bonus) > 0).length;
+  const avg = rk.reduce((s, p) => s + p.score, 0) / rk.length;
+  const box = (l, v, s) => `<div class="kpi"><div class="kl">${l}</div><div class="kv">${v}</div><div class="kd">${s}</div></div>`;
+  return `<div class="kpis sgsum">${box('Projected bonus payout', '$' + pay.toLocaleString(), 'If the month ended today')}${box('Earning a bonus', earning + ' of ' + rk.length, 'Ranked people')}${box('Average score', avg.toFixed(1), d.month)}</div>`;
+}
+/** Managers on a wide screen: everyone by every category, shaded by how close to perfect. Tap a row for the details. */
+function scoreGridHtml(people, d) {
+  const ms = (d.metrics || []);
+  if (!people.length || !ms.length || !people[0].detail) return '';
+  const cell = (m) => {
+    if (!m || !m.of) return '<span class="sgc na">–</span>';
+    const v = Math.round(m.done / m.of * 100);
+    return `<span class="sgc ${v >= 98 ? 'a' : v >= 90 ? 'b' : v >= 80 ? 'c' : 'd'}" title="${esc(m.label)}: ${m.done} of ${m.of}">${v}</span>`;
+  };
+  const short = (l) => l.replace('End-of-day ', '').replace(' and appearance', '').replace('Winning the day', 'Win the day').replace('Truck checklist', 'Truck list').replace('Equipment care', 'Equipment');
+  return `<section class="card sgrid"><div class="obch"><div><h3>Everyone, every category</h3><small>Darker is closer to perfect. Tap a row for what was marked off.</small></div>
+      <div class="sgkey"><span>Under 80%</span><i class="sgc d"></i><i class="sgc c"></i><i class="sgc b"></i><i class="sgc a"></i><span>100%</span></div></div>
+    <div class="obscroll"><div class="sgt" style="--n:${ms.length}"><div class="sgr sgh"><span>#</span><span>Name</span>${ms.map((m) => `<span title="${esc(m.label)}">${esc(short(m.label))}<small>${m.points}</small></span>`).join('')}<span>Score</span><span>Tier</span></div>
+    ${people.map((p) => { const by = {}; (p.detail.metrics || []).forEach((m) => { by[m.label] = m; }); return `<button class="sgr" data-act="sgopen" data-name="${esc(p.name)}"><span class="sgn">${p.rank || '–'}</span><span class="sgname"><b>${pname(p.name)}</b><small>${esc(p.team || '')} · ${p.days} d</small></span>${ms.map((m) => cell(by[m.label])).join('')}<span class="sgs">${p.score}</span><span class="sgtier ${p.bonus ? 'ok' : ''}">${p.ranked ? (p.bonus ? '$' + p.bonus : '—') : 'New'}</span></button>`; }).join('')}
+    </div></div></section>`;
+}
+function renderScores(d) {
+  VIEW = 'scores';
+  setChrome('scores');
+  const full = !!d.full;
+  const canFix = full && !!MGR_PIN;
+  let ranked = d.people.filter((p) => p.ranked);
+  let newer = d.people.filter((p) => !p.ranked);
+  if (full && SCORE_FILTER === 'low') { ranked = ranked.filter((p) => p.score < 90); newer = newer.filter((p) => p.score < 90); }
+  const row = (p) => {
+    const c = truckColor(p.name);
+    const mine = p.name === ME || p.self;
+    const head = `<div class="lb-rank${p.rank && p.rank <= 3 ? ' r' + p.rank : ''}">${p.rank || '–'}</div>
+      <div class="avatar" style="background:${hexA(c, 0.16)};color:${c}">${esc(initials(p.name))}</div>
+      <div class="lb-name"><b>${pname(p.name)}</b>${mine ? '<span class="you">You</span>' : ''}
+        <div class="muted" style="font-size:13px">${esc(p.team || '')}${p.days != null ? ` · ${p.days} ${p.days === 1 ? 'day' : 'days'}` : ''}</div>
+        ${full && (p.week || (p.attention || []).length) ? `<div class="lb-tags">${weekBadge(p.week)}${p.attention.map((a) => `<span class="lb-tag">${esc(a)}</span>`).join('')}</div>` : ''}</div>
+      ${p.score != null ? `<div class="lb-score">${p.score}${full && p.ranked && p.bonus != null ? `<small class="lb-bonus${p.bonus ? '' : ' none'}">${p.bonus ? '$' + p.bonus : 'No bonus'}</small>` : ''}</div>` : ''}`;
+    if (!full || !p.detail) return `<div class="lb-row${mine ? ' me' : ''}">${head}</div>`;
+    const open = SCORE_OPEN.has(p.name);
+    return `<details class="lb-det${mine ? ' me' : ''}" data-name="${esc(p.name)}"${open ? ' open' : ''}><summary class="lb-row">${head}</summary>${scoreDetailHtml(p, canFix)}</details>`;
+  };
+  let html = `<div class="ltitle"><h1>Scores</h1><div class="lsub">${esc(d.month)} · resets on the 1st</div>${updLine(d)}</div>`;
+  if (d.fromCache) html += `<div class="cachenote">${icon('nosignal')}<span>No signal. Showing the scoreboard saved at ${fmtClockMs(d.savedAt)}.</span></div>`;
+  const me = (ME || SIGNED) && d.people.find((p) => p.self || p.name === (SIGNED || ME));
+  if (me && me.score != null) {
+    const size = 88, r = 38, c = 2 * Math.PI * r, f = Math.min(1, me.score / 100);
+    html += `<div class="card me-score">
+      <svg class="ring" width="${size}" height="${size}" viewBox="0 0 88 88" role="img" aria-label="Your score ${me.score} out of 100">
+        <circle cx="44" cy="44" r="${r}" fill="none" stroke="var(--fill)" stroke-width="9"/>
+        <circle cx="44" cy="44" r="${r}" fill="none" stroke="var(--accent)" stroke-width="9" stroke-linecap="round" stroke-dasharray="${(c * f).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 44 44)"/>
+        <text x="44" y="51" text-anchor="middle">${me.score}</text></svg>
+      <div style="flex:1;min-width:0"><div class="muted" style="font-size:13px;font-weight:600">YOUR SCORE · ${esc(me.name.toUpperCase())}</div>
+        <div style="font-size:20px;font-weight:700">${me.ranked ? `#${me.rank} this month` : 'Not ranked yet'}</div>
+        <div class="muted" style="font-size:14px">${me.days} ${me.days === 1 ? 'day' : 'days'} worked</div>
+        ${me.week || (me.attention || []).length ? `<div class="lb-tags">${weekBadge(me.week)}${(me.attention || []).map((a) => `<span class="lb-tag">${esc(a)}</span>`).join('')}</div>` : ''}</div></div>`;
+    if (!full && me.detail) html += `<details class="card sd-card"><summary><b>What counted for you</b><span class="muted"> · tap to see</span></summary>${scoreDetailHtml(me, false)}</details>`;
+  } else if (me) {
+    html += `<div class="card me-score"><div style="flex:1"><div class="muted" style="font-size:13px;font-weight:600">YOUR PLACE · ${esc(me.name.toUpperCase())}</div>
+      <div style="font-size:22px;font-weight:700">${me.ranked ? `#${me.rank} of ${d.people.filter((p) => p.ranked).length}` : 'Not ranked yet'}</div>
+      <div class="muted" style="font-size:14px">${me.ranked ? 'this month' : `Needs ${d.minDays} days worked`}</div></div></div>`;
+  }
+  if (d.today.length) {
+    html += `<div class="group-h">Today’s trucks</div><div class="rows">` +
+      d.today.map((t) => {
+        const pct = t.total ? Math.round((t.done / t.total) * 100) : 0;
+        const c = truckColor(t.vehicle);
+        return `<div class="tb-row"><div class="tb-head"><span class="dot" style="background:${c}"></span><b>${esc(t.vehicle)}</b><span>${t.done} of ${t.total} done</span></div>
+          <div class="progress"><i style="width:${pct}%;background:${c}"></i></div></div>`;
+      }).join('') + `</div>`;
+  }
+  if (full) {
+    html += `<div class="card mgr-note">${icon('user')}<span>Manager view: you see everyone’s points and bonus tier. Tap a name for what was marked off. Crew see their own score and their place, never dollar amounts.${(d.tiers || []).length ? ` Tiers: ${d.tiers.map((t) => t.min + '%+ $' + t.amount).join(' · ')}.` : ''}</span></div>
+      <div class="seg" style="margin:0 0 12px">${[['all', 'Everyone'], ['low', 'Below 90']].map(([k, l]) => `<button class="${k === SCORE_FILTER ? 'on' : ''}" data-act="scorefilter" data-f="${k}">${l}</button>`).join('')}</div>`;
+    html += scoreSummaryHtml(d) + scoreGridHtml(ranked.concat(newer), d);
+  }
+  html += `<div class="group-h">${full ? 'Leaderboard' : 'Placement'} · updated ${esc(d.through)}</div><div class="rows">`;
+  html += ranked.length ? ranked.map(row).join('') : `<div class="row muted">${full && SCORE_FILTER === 'low' ? 'Everyone ranked is at 90 or above.' : `No one has worked ${d.minDays} days yet this month.`}</div>`;
+  html += `</div>`;
+  if (newer.length) html += `<div class="group-h">Not ranked yet · needs ${d.minDays} days</div><div class="rows">${newer.map(row).join('')}</div>`;
+  html += `<div class="group-h">How to score 100</div><div class="rows">` +
+    d.metrics.map((m) => `<div class="metric"><span>${esc(m.hint)}</span><b>${m.points}</b></div>`).join('') + `</div>
+    <p class="muted" style="font-size:13px;padding:0 16px;margin:-8px 0 0">Truck and job points are shared by everyone on the truck that day. Attendance, punctuality and uniform are yours alone. Attendance: show up every day you’re on a truck or have a start time set. A clock-in at any time counts, and so does your truck starting its day or you sending a report. Other days, like most weekends, are optional. Punctuality: clock in by your start time every day Monday to Sunday; one late of 5 minutes or less is a warning, a second late or one over 5 minutes loses the week. Uniform: checked at Start day.</p>`;
+  if (!MGR_PIN) html += `<button class="linkbtn" data-act="manager" style="font-size:14px;margin-top:16px">Manager sign-in</button>`;
+  app.innerHTML = html;
+}
+document.addEventListener('toggle', (e) => {
+  const t = e.target;
+  if (t.classList && t.classList.contains('lb-det')) { if (t.open) SCORE_OPEN.add(t.dataset.name); else SCORE_OPEN.delete(t.dataset.name); }
+}, true);
+
+/* ---------- Managers and owners: adjust one person's score right from the Scores screen ---------- */
+const SADJ_CATS = [['runbacks', 'Runbacks'], ['attendance', 'Attendance'], ['equipment', 'Equipment care'], ['truck', 'Truck checklist'], ['winDay', 'Winning the day'],
+  ['fulfillment', 'Fulfillment'], ['paperwork', 'Paperwork'], ['onTime', 'Punctuality'], ['uniform', 'Uniform'], ['checkout', 'Checkout']];
+let SADJ = null;
+function scoreAdjHtml(p) {
+  if (!SADJ || SADJ.name !== p.name) return `<button class="sbtn fill sd-adjbtn" data-act="sadjopen" data-name="${esc(p.name)}">${icon('sliders')}Adjust ${esc(p.name.split(' ')[0])}’s score</button>`;
+  const A = SADJ;
+  const acts = [['Give credit', 'Give credit'], ['Take points', 'Take points'], ['Void day', 'Don’t count the day']];
+  const cats = (A.action === 'Give credit' ? [['all', 'All']] : []).concat(SADJ_CATS);
+  return `<div class="sadj"><div class="sadjh"><b>Adjust ${esc(p.name)}’s score</b><button class="sd-undo" data-act="sadjclose">Cancel</button></div>
+    <label class="lbl" style="margin-top:6px">Day<input type="date" id="sadjDate" value="${esc(A.dk)}" max="${esc(dayKeyFor(0))}"></label>
+    <div class="seg sadjseg">${acts.map(([k, l]) => `<button class="${A.action === k ? 'on' : ''}" data-act="sadjact" data-v="${k}">${l}</button>`).join('')}</div>
+    <p class="sd-sub" style="margin:6px 0 8px">${A.action === 'Give credit' ? 'Counts what you pick as done that day (a miscommunication, an excused miss).' : A.action === 'Take points' ? 'Marks what you pick as missed that day (a judgment call, like equipment care or uniform).' : 'Takes the whole day out of their score, as if they didn’t work it.'}</p>
+    ${A.action === 'Void day' ? '' : `<div class="sadjcats">${cats.map(([k, l]) => `<button class="tchip${A.items.has(k) ? ' on' : ''}" data-act="sadjcat" data-v="${k}" aria-pressed="${A.items.has(k)}">${l}</button>`).join('')}</div>`}
+    <label class="lbl" for="sadjWhy">Reason</label><input type="text" id="sadjWhy" maxlength="200" placeholder="e.g. Clocked in on the office tablet, Homebase missed it" value="${esc(A.why)}">
+    <button class="big small" data-act="sadjsave" style="margin-top:10px">Save adjustment</button></div>`;
+}
+function sadjKeep() { if (!SADJ) return; const d = $('#sadjDate'), w = $('#sadjWhy'); if (d) SADJ.dk = d.value; if (w) SADJ.why = w.value; }
+function sadjRedraw() { const c = read(scoresKey(), null); if (c) keepScroll(true, () => renderScores(c)); }
+async function sadjSave(btn) {
+  sadjKeep();
+  const A = SADJ;
+  if (!A.dk) { toast('Pick the day.', true); return; }
+  const items = A.action === 'Void day' ? ['All'] : A.items.has('all') ? ['All'] : SADJ_CATS.filter(([k]) => A.items.has(k)).map(([, l]) => l);
+  if (!items.length) { toast('Pick what it’s for.', true); return; }
+  if (!A.why.trim()) { toast('Add a short reason so it’s clear later.', true); return; }
+  btn.disabled = true;
+  try {
+    const r = await callT('addScoreAdjustment', 60000, MGR_PIN, { dateKey: A.dk, truck: '', person: A.name, action: A.action, items, reason: A.why.trim() });
+    btn.disabled = false;
+    if (!r.ok) { toast(r.message, true); return; }
+    toast(r.message); SADJ = null; SCORE_OPEN.add(A.name); loadScores(true);
+  } catch (e) { btn.disabled = false; toast((e && e.message) || 'Couldn’t save', true); }
+}
+async function sadjUndo(row, btn) {
+  if (!(await ask('Undo this adjustment?', 'The score goes back to what was earned. It stays in the Score Adjustments tab marked Removed.', 'Undo'))) return;
+  btn.disabled = true;
+  try { const r = await callT('removeScoreAdjustment', 60000, MGR_PIN, Number(row)); toast(r.message, !r.ok); loadScores(true); }
+  catch (e) { btn.disabled = false; toast((e && e.message) || 'Couldn’t undo', true); }
+}
+
+/* ---------- One-tap fixes: tap a line where someone lost points, pick why, done ---------- */
+let SFIX = null;
+const SFIX_WHY = ['Was there', 'Excused', 'App or Homebase problem', 'Not their fault'];
+function sfixItem(p, x) {
+  const open = SFIX && SFIX.name === p.name && SFIX.i === x._i;
+  const cat = (SADJ_CATS.find(([k]) => k === x.k) || [])[1] || '';
+  const head = `<button class="sd-item miss sd-tap${open ? ' open' : ''}" data-act="sfix" data-name="${esc(p.name)}" data-i="${x._i}" aria-expanded="${open}"><span class="sd-dot"></span><span>${esc(x.w)}</span><span class="sd-fixl">${open ? 'Close' : 'Fix'}</span></button>`;
+  if (!open) return head;
+  const weekNote = x.k === 'onTime' && (x.days || []).length ? ` (${x.days.length} late ${x.days.length === 1 ? 'day' : 'days'} that week)` : '';
+  return head + `<div class="sfix"><div class="sfixh">Give back ${esc(cat || 'these points')}${weekNote} because:</div>
+    <div class="sfixr">${SFIX_WHY.map((w) => `<button class="tchip" data-act="sfixgo" data-why="${esc(w)}">${esc(w)}</button>`).join('')}<button class="tchip" data-act="sfixother">Other…</button></div>
+    ${SFIX.other ? `<div class="sfixo"><input type="text" id="sfixWhy" maxlength="200" placeholder="Why is this fair?"><button class="sbtn fill" data-act="sfixgo" data-why="">Give credit</button></div>` : ''}
+    ${x.k === 'onTime' ? '' : `<button class="linkbtn sfixvoid" data-act="sfixvoid">Or don’t count ${esc(fmtDayKey(x.d))} at all for ${esc(p.name.split(' ')[0])}</button>`}</div>`;
+}
+function sfixFind() {
+  const c = read(scoresKey(), null);
+  const p = c && c.people.find((x) => x.name === SFIX.name);
+  return p && p.detail ? { p, x: p.detail.miss[SFIX.i] } : null;
+}
+async function sfixSave(action, why, btn) {
+  const f = sfixFind();
+  if (!f) return;
+  const { p, x } = f;
+  if (action !== 'Void day' && !why) { toast('Say why in a few words.', true); const i = $('#sfixWhy'); if (i) i.focus(); return; }
+  const cat = (SADJ_CATS.find(([k]) => k === x.k) || [])[1];
+  const days = x.k === 'onTime' && (x.days || []).length ? x.days : [x.d];
+  const list = days.map((dk) => ({ dateKey: dk, truck: '', person: p.name, action, items: action === 'Void day' ? ['All'] : [cat], reason: why || 'Day not counted' }));
+  if (btn) btn.disabled = true;
+  try {
+    const r = await callT('addScoreAdjustments', 60000, MGR_PIN, list);
+    if (!r.ok) { toast(r.message, true); if (btn) btn.disabled = false; return; }
+    toast(r.message); SFIX = null; SCORE_OPEN.add(p.name); loadScores(true);
+  } catch (e) { if (btn) btn.disabled = false; toast((e && e.message) || 'Couldn’t save', true); }
+}
+
+/* ---------- Preview a walkthrough video or a job photo inside the app ---------- */
+let MV = null;
+function mvClose() { if (MV && MV.el) MV.el.remove(); MV = null; }
+function mvShell(title) {
+  mvClose();
+  const el = document.createElement('div');
+  el.className = 'phview mview';
+  el.setAttribute('role', 'dialog');
+  el.setAttribute('aria-label', title || 'Preview');
+  el.innerHTML = `<div class="phvtop"><button type="button" data-act="mvclose" aria-label="Close">${icon('x')}</button><span>${esc(title || '')}</span><span class="mvopen"></span></div><div class="phvimg"><span class="phvload">Loading…</span></div>`;
+  document.body.appendChild(el);
+  MV = { el };
+  return el;
+}
+async function mvVideo(url, title) {
+  const el = mvShell(title || 'Walkthrough video');
+  try {
+    const r = await callT('getVideoPreview', 30000, PIN, url);
+    if (!MV || MV.el !== el) return;
+    if (!r.ok) { el.querySelector('.phvload').textContent = r.message; return; }
+    el.querySelector('.mvopen').innerHTML = `<a href="${esc(r.open)}" target="_blank" rel="noopener">Drive</a>`;
+    el.querySelector('.phvimg').innerHTML = `<iframe class="mvframe" src="${esc(r.src)}" allow="autoplay; fullscreen" allowfullscreen title="${esc(title || 'Walkthrough video')}"></iframe>`;
+  } catch (e) {
+    if (MV && MV.el === el) el.querySelector('.phvload').textContent = isNetErr(e) ? 'No signal. Try again when you have signal.' : 'The video couldn’t load.';
+  }
+}
+/* Tab label: the kind, then the file name without the contract # ("Floor plan · ballroom"). */
+function smTab(x, k) {
+  const nm = String(x.name || '').replace(/^\s*\d{6,12}[\s_\-·.]*/, '').trim();
+  const kind = x.kind && x.kind !== 'Other' ? x.kind : (x.kind === 'Other' ? 'Info' : '');
+  if (!nm) return kind || 'Plan ' + (k + 1);
+  return kind && nm.toLowerCase().indexOf(kind.toLowerCase()) === -1 ? kind + ' · ' + nm : nm;
+}
+/** A job's site map(s), full screen: Drive's viewer, so PDFs and pictures both zoom. Several maps get tabs. */
+async function mvSiteMap(contract, title, start) {
+  const el = mvShell(title || 'Site map');
+  try {
+    const r = await callT('getSiteMaps', 30000, PIN, contract);
+    if (!MV || MV.el !== el) return;
+    if (!r.maps || !r.maps.length) { el.querySelector('.phvload').textContent = 'No plans for this job yet. Ask the office to add them.'; return; }
+    const show = (i) => {
+      const m = r.maps[i];
+      el.querySelector('.mvopen').innerHTML = m.open ? `<a href="${esc(m.open)}" target="_blank" rel="noopener">Drive</a>` : '';
+      el.querySelector('.phvimg').innerHTML = `${r.maps.length > 1 ? `<div class="smtabs">${r.maps.map((x, k) => `<button class="tchip${k === i ? ' on' : ''}" data-smi="${k}">${esc(smTab(x, k))}</button>`).join('')}</div>` : ''}<iframe class="mvframe smframe" src="${esc(m.src)}" allow="fullscreen" allowfullscreen title="${esc(m.name || 'Site map')}"></iframe>`;
+      el.querySelectorAll('[data-smi]').forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); show(Number(b.dataset.smi)); }));
+    };
+    show(Math.min(Math.max(0, Number(start) || 0), r.maps.length - 1));
+  } catch (e) {
+    if (MV && MV.el === el) el.querySelector('.phvload').textContent = isNetErr(e) ? 'No signal. Try again when you have signal.' : 'The site map couldn’t load.';
+  }
+}
+async function mvPhoto(url, title) {
+  const el = mvShell(title || 'Photo');
+  try {
+    const r = await callT('getJobPhoto', 30000, MGR_PIN, url);
+    if (!MV || MV.el !== el) return;
+    if (r.open) el.querySelector('.mvopen').innerHTML = `<a href="${esc(r.open)}" target="_blank" rel="noopener">Drive</a>`;
+    el.querySelector('.phvimg').innerHTML = r.ok ? `<img src="${r.data}" alt="${esc(title || 'Photo')}">` : `<span class="phvload">${esc(r.message)}</span>`;
+  } catch (e) {
+    if (MV && MV.el === el) el.querySelector('.phvload').textContent = isNetErr(e) ? 'No signal. Try again when you have signal.' : 'The photo couldn’t load.';
+  }
+}
+document.addEventListener('keydown', (e) => { if (MV && e.key === 'Escape') mvClose(); });

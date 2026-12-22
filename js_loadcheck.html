@@ -1,0 +1,162 @@
+/* ---------- Load checks: every job is checked Loaded (Lead+) then Verified (Manager/Owner, a different person) ---------- */
+function lcFind(key) {
+  const d = LAST_DATA;
+  if (!d) return null;
+  for (const v of d.vehicles) { const j = v.jobs.find((x) => x.key === key); if (j) return { v, j }; }
+  return null;
+}
+/** Weekends (Sat, Sun): Loaded is enough to be Ready; a manager's Verified is optional (no manager may be around). */
+function lcWeekend() { const k = LAST_DATA && LAST_DATA.dateKey; if (!k) return false; const p = k.split('-'); const w = new Date(+p[0], +p[1] - 1, +p[2]).getDay(); return w === 0 || w === 6; }
+/** verified = Ready: Loaded and Verified, or just Loaded on a weekend. */
+function lcCount(v) {
+  const need = v.jobs.filter((j) => j.lc);
+  const wk = lcWeekend();
+  return { need: need.length, loaded: need.filter((j) => j.lc.loaded).length, verified: need.filter((j) => j.lc.loaded && (j.lc.verified || wk)).length, checked: need.filter((j) => j.lc.loaded && j.lc.verified).length, weekend: wk };
+}
+function lcWho(c) {
+  if (!c) return '';
+  const today = LAST_DATA && LAST_DATA.dateKey && c.day && c.day !== dayKeyFor(0) ? ' (' + c.day.slice(5).replace('-', '/') + ')' : '';
+  return esc(c.by) + (c.at ? ' · ' + esc(c.at) + today : '');
+}
+function lcRowInner(j) {
+  const l = j.lc || {};
+  const b = (step, label, who) => {
+    const c = l[step];
+    return `<button class="lcb${c ? ' on' : ''}" data-act="lc" data-key="${esc(j.key)}" data-step="${step}" aria-pressed="${c ? 'true' : 'false'}">
+      <span class="lcbox">${c ? icon('check') : ''}</span><span class="lct"><b>${label}</b><small>${c ? lcWho(c) : who}</small></span></button>`;
+  };
+  // Loaded stays locked until every pull sheet line is loaded, external delivery, or short with a reason.
+  const left = j.ps && !l.loaded && psWay() !== 'pickup' ? j.ps.total - (j.ps.addressed == null ? j.ps.done : j.ps.addressed) : 0;
+  const loadedBtn = left > 0
+    ? `<button class="lcb locked" data-act="lclocked" data-key="${esc(j.key)}" aria-disabled="true"><span class="lcbox">${icon('lock')}</span><span class="lct"><b>Loaded</b><small>Finish the pull sheet first · ${left} ${left === 1 ? 'line' : 'lines'} left</small></span></button>`
+    : b('loaded', 'Loaded', 'Truck or loading lead');
+  return loadedBtn + b('verified', 'Verified', lcWeekend() ? 'Optional on weekends' : l.loaded ? 'Manager, a different person' : 'Manager, after Loaded');
+}
+function lcRow(j) {
+  if (!j.lc) return '';
+  return `<div class="lcrow" data-lc="${esc(j.key)}"><div class="lch">${icon('box')}Load check</div><div class="psslot">${psJobBtn(j)}</div><div class="lcbtns">${lcRowInner(j)}</div></div>`;
+}
+function lcItems(v) {
+  if (psWay() === 'pickup') return '';
+  const ps = v.jobs.filter((j) => j.lc && j.ps);
+  if (!ps.length) return '';
+  const t = ps.reduce((a, j) => a + j.ps.total, 0), d = ps.reduce((a, j) => a + j.ps.done, 0);
+  return ` · Items ${d}/${t}`;
+}
+function lcBadgeInner(v) {
+  const n = lcCount(v);
+  const items = lcItems(v);
+  if (n.verified === n.need && n.weekend && n.checked < n.need) return `${icon('check')}<span><b>Ready to roll</b> · all ${n.need} ${n.need === 1 ? 'job' : 'jobs'} loaded. Weekend: no manager check needed, start the day as normal.</span>`;
+  if (n.verified === n.need) return `${icon('check')}<span><b>Ready to roll</b> · all ${n.need} ${n.need === 1 ? 'job' : 'jobs'} loaded and verified</span>`;
+  if (n.weekend) return `${icon('box')}<span><b>Load check</b> · Loaded ${n.loaded}/${n.need}${items} · Weekend: Loaded is all you need</span>`;
+  return `${icon('box')}<span><b>Load check</b> · Loaded ${n.loaded}/${n.need} · Verified ${n.verified}/${n.need}${items}</span>`;
+}
+function lcBadge(v) {
+  if (!LAST_DATA || !LAST_DATA.loadChecks) return '';
+  const n = lcCount(v);
+  if (!n.need) return '';
+  return `<div class="lcbadge${n.verified === n.need ? ' ready' : ''}" data-lcveh="${esc(v.vehicle)}">${lcBadgeInner(v)}</div>`;
+}
+function lcRedraw(found) {
+  const row = document.querySelector(`.lcrow[data-lc="${CSS.escape(found.j.key)}"] .lcbtns`);
+  if (row) row.innerHTML = lcRowInner(found.j);
+  const slot = document.querySelector(`.lcrow[data-lc="${CSS.escape(found.j.key)}"] .psslot`);
+  if (slot) slot.innerHTML = psJobBtn(found.j);
+  const badge = document.querySelector(`.lcbadge[data-lcveh="${CSS.escape(found.v.vehicle)}"]`);
+  if (badge) { const n = lcCount(found.v); badge.classList.toggle('ready', n.verified === n.need); badge.innerHTML = lcBadgeInner(found.v); }
+}
+async function lcTap(el) {
+  const found = lcFind(el.dataset.key);
+  if (!found) return;
+  const step = el.dataset.step, j = found.j, cur = (j.lc || {})[step];
+  const label = step === 'loaded' ? 'Loaded' : 'Verified';
+  if (cur) {
+    if (!(await ask(`Undo ${label}?`, `${j.jobName} · checked by ${cur.by}. Only ${cur.by} or a manager can undo it.`, 'Undo check', true))) return;
+  } else {
+    if (step === 'verified' && !(j.lc || {}).loaded) { toast('Check Loaded first. Verifying comes second.', true); return; }
+    const who = SIGNED || ME || '';
+    const ps = j.ps, open = step === 'loaded' && ps && ps.total ? ps.total - ps.done : 0;
+    const msg = step === 'loaded'
+      ? (open ? `${open} of ${ps.total} pull sheet lines aren’t checked off${ps.short ? ' (' + ps.short + ' short)' : ''}. Only mark Loaded if they really are on the truck, strapped, and nothing is missing.` : 'Everything on the pull sheet for this job (equipment, tools and supplies) is on the truck, strapped, and nothing is missing.')
+      : 'You looked it over yourself: the items match the pull sheet, nothing is damaged, and it is loaded right for the stop order.';
+    if (!(await ask(`${label}: ${j.jobName}`, msg + (who ? ` Signed as ${who}.` : ''), `Mark ${label}`))) return;
+  }
+  // Instant when it's clearly allowed: show the check now, save in the background, put it back if the save fails.
+  const who = SIGNED || ME || '';
+  const rank = typeof MGR_PIN === 'string' && MGR_PIN ? Math.max(3, roleRank()) : roleRank();
+  const lc0 = Object.assign({}, j.lc || {});
+  const same = (a, b) => String(a || '').toLowerCase() === String(b || '').toLowerCase();
+  let quick = false;
+  if (who && (SIGNED || MGR_PIN)) {
+    if (cur) quick = (same(cur.by, who) || rank >= 3) && !(step === 'loaded' && lc0.verified && rank < 3);
+    else quick = step === 'loaded' ? rank >= 2 : rank >= 3 && lc0.loaded && !same(lc0.loaded.by, who);
+  }
+  if (quick) {
+    const n = new Date();
+    const at = fmt12(`${pad(n.getHours())}:${pad(n.getMinutes())}`);
+    j.lc = Object.assign({}, lc0, { [step]: cur ? null : { by: who, at, day: dayKeyFor(0), how: '' } });
+    lcRedraw(found);
+    toast(cur ? 'Check cleared.' : label + ' check saved');
+  } else el.disabled = true;
+  const note = !cur && step === 'loaded' && j.ps ? `Pull sheet ${j.ps.done}/${j.ps.total}${j.ps.short ? ', ' + j.ps.short + ' short' : ''}` : '';
+  // No signal: a check that's clearly allowed is kept on the phone and sent when signal comes back.
+  if (quick && isOffline()) {
+    const q = psQ(); q.push({ t: 'lc', key: j.key, step, undo: !!cur, note, at: (j.lc[step] || {}).at || fmt12(`${pad(new Date().getHours())}:${pad(new Date().getMinutes())}`), by: who, off: true }); psQSave(q);
+    toast((cur ? 'Check cleared' : label + ' saved') + ' on this phone. It sends when there’s signal.');
+    return;
+  }
+  if (isOffline()) { el.disabled = false; toast('No signal. Sign in with your own account to save checks without signal.', true); return; }
+  const undoIt = (msg) => { j.lc = lc0; lcRedraw(found); toast(msg, true); };
+  try {
+    const r = await callT('saveLoadCheck', 20000, PIN, j.key, step, !!cur, typeof MGR_PIN === 'string' ? MGR_PIN : '', who, note);
+    if (r && r.lc) { j.lc = r.lc; lcRedraw(found); }
+    if (r && r.ok) { if (!quick) toast(r.message || 'Saved'); return; }
+    if (quick) { if (!(r && r.lc)) { j.lc = lc0; lcRedraw(found); } toast((r && r.message) || 'Couldn’t save the check.', true); return; }
+    el.disabled = false;
+    if (r && r.needManager && !MGR_PIN && !SIGNED) {
+      if (await ask('Who is checking?', r.message, 'Manager sign-in')) showMgrLogin();
+      return;
+    }
+    toast((r && r.message) || 'Couldn’t save the check.', true);
+  } catch (e) {
+    el.disabled = false;
+    if (quick && isNetErr(e)) { const q = psQ(); q.push({ t: 'lc', key: j.key, step, undo: !!cur, note, at: '', by: who }); psQSave(q); toast('Weak signal. The check is saved on this phone and will send.'); return; }
+    if (quick) { undoIt(isNetErr(e) ? 'No signal, so the check didn’t save. Try again when you have signal.' : 'Couldn’t save the check: ' + ((e && e.message) || e)); return; }
+    if (isNetErr(e)) toast('No signal. Try again when you have signal.', true); else handleErr(e);
+  }
+}
+/** For the Start day screen: jobs on this truck that aren't loaded and verified yet. */
+function lcMissingFor(dateKey, vehicle) {
+  const d = LAST_DATA;
+  const v = d && d.loadChecks && d.dateKey === dateKey && d.vehicles.find((x) => x.vehicle === vehicle);
+  if (!v) return null;
+  const n = lcCount(v);
+  if (!n.need) return null;
+  const wk = n.weekend;
+  return { need: n.need, block: !!d.loadCheckBlock, weekend: wk, missing: v.jobs.filter((j) => j.lc && !(j.lc.loaded && (j.lc.verified || wk))).map((j) => j.jobName + (j.ps && psWay() !== 'pickup' ? ` · ${j.ps.done}/${j.ps.total} items` : '') + (j.lc.loaded ? ' (needs Verified)' : wk ? ' (needs Loaded)' : ' (needs Loaded and Verified)')) };
+}
+function lcStartWarn(d) {
+  const m = lcMissingFor(d.dateKey, d.vehicle);
+  if (!m || !m.missing.length || (d.log && d.log.timeOut24)) return '';
+  return `<div class="lcwarn" role="alert">${icon('alert')}<div><b>Truck isn’t Ready: ${m.missing.length} of ${m.need} ${m.need === 1 ? 'job needs' : 'jobs need'} load checks</b>
+    <ul>${m.missing.map((x) => `<li>${esc(x)}</li>`).join('')}</ul><span>${m.block ? 'Start day opens once every job is Loaded and Verified. Go back to the jobs to check them.' : 'You can still start the day, but leaving before every job is Loaded and Verified costs the crew points (Truck checklist), and managers get an email.'}</span></div></div>`;
+}
+/** Owner switch on the Accounts screen. */
+function lcSettingCard(st) {
+  if (!st) return '';
+  const on = !!st.loadCheckBlock;
+  return `<div class="card"><h3 style="margin-top:0">Load checks</h3>
+    <p class="muted" style="margin:4px 0 10px">When a truck’s jobs aren’t all Loaded and Verified at Start day:</p>
+    <div class="seg"><button class="${on ? '' : 'on'}" data-act="lcmode" data-v="0">Warn and email</button><button class="${on ? 'on' : ''}" data-act="lcmode" data-v="1">Block Start day</button></div></div>`;
+}
+async function lcSetMode(el) {
+  const v = el.dataset.v === '1';
+  if (ACCTS && ACCTS.settings && !!ACCTS.settings.loadCheckBlock === v) return;
+  if (v && !(await ask('Block Start day?', 'Trucks won’t be able to start their day until every job is Loaded and Verified. Make sure leads and managers can sign in first.', 'Block Start day'))) return;
+  try {
+    const r = await callT('saveAppSetting', 20000, MGR_PIN, 'LOAD_CHECK_BLOCK', v);
+    if (ACCTS) ACCTS.settings = r.settings;
+    renderAccounts();
+    toast(v ? 'Start day is blocked until trucks are Ready' : 'Start day warns and emails managers');
+  } catch (e) { handleErr(e); }
+}

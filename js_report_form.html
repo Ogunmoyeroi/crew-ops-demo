@@ -1,0 +1,773 @@
+/* ---------- Report form ---------- */
+function detailFromCache(key) {
+  const d = LAST_DATA;
+  if (!d) return null;
+  for (const v of d.vehicles) {
+    const j = v.jobs.find((x) => x.key === key);
+    if (!j) continue;
+    const crew = v.crewNames || [];
+    return {
+      key,
+      job: {
+        dateKey: d.dateKey, contract: j.contract, jobName: j.jobName, vehicle: v.vehicle, crewText: v.crewText, team: v.team,
+        delPu: j.delPu || '', address: j.address, notes: j.notes, flags: j.flags, timing: j.timing, empTime: j.empTime,
+        custArrival: j.custArrival, dayOf: j.dayOf,
+      },
+      dayLabel: d.label, crewNames: crew, otherNames: (d.names || []).filter((n) => crew.indexOf(n) === -1),
+      crewCount: crew.length, stamps: Object.assign({}, j.site && j.site.arrive ? { siteArrive: j.site.arrive } : {}, j.site && j.site.leave ? { siteLeave: j.site.leave } : {},
+        j.delay && j.delay.start ? { delayStart: j.delay.start } : {}, j.delay && j.delay.end ? { delayEnd: j.delay.end } : {}), status: j.status === 'Queued' ? 'Completed' : j.status, offline: true,
+    };
+  }
+  return null;
+}
+
+async function openJob(key) {
+  EDIT = null;
+  setChrome('form', 'Job report');
+  loading('Opening job…', 'form');
+  try {
+    if (isOffline()) throw new Error('offline');
+    const d = await callT('getJobDetail', 15000, PIN, key);
+    if (d.missing) {
+      app.innerHTML = `<div class="card"><h3>This job moved</h3><p class="muted">It’s no longer on the schedule under this truck and day. Refresh to see the updated list.</p>
+        <button class="big" data-act="jobs">Back to jobs</button></div>`;
+      return;
+    }
+    renderForm(d);
+    // Shared job: let the other trucks see this report was started (fire and forget).
+    if (d.shared && !EDIT) callT('markReportStarted', 15000, PIN, key, SIGNED || ME || '').catch(() => {});
+  } catch (e) {
+    if (!isNetErr(e)) { handleErr(e); return; }
+    const d = detailFromCache(key);
+    if (d) renderForm(d); else showNoCache();
+  }
+}
+
+function chips(group, options, multi, selected) {
+  selected = selected || [];
+  return `<div class="chips" data-group="${group}" data-multi="${multi ? 'true' : 'false'}">` +
+    options.map((o) => `<button type="button" class="chip${selected.indexOf(o) !== -1 ? ' on' : ''}" data-val="${esc(o)}">${esc(o)}</button>`).join('') +
+    `</div>`;
+}
+
+function timeField(id, label) {
+  return `<label class="lbl">${label}</label>
+    <div class="timerow"><input type="time" id="${id}" step="60" data-time="1"><button type="button" class="now" data-act="now" data-field="${id}">Now</button></div>
+    <div class="stamp" id="${id}_note"></div>`;
+}
+
+/* Android: the phone's camera app often makes Android close the browser behind it, so the photo (and the page) is lost.
+   There the app uses its own camera screen instead; the phone's camera stays as the fallback. iPhone keeps the native camera. */
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
+function photoField(tag, label) {
+  const take = IS_ANDROID && navigator.mediaDevices && navigator.mediaDevices.getUserMedia
+    ? `<button type="button" class="camera" data-act="incam" data-photo="${tag}">${icon('camera')}Take photo</button>`
+    : `<label class="camera">${icon('camera')}Take photo<input type="file" accept="image/&#42;" capture="environment" data-photo="${tag}"></label>`;
+  return `<label class="lbl">${label || 'Photo (optional)'}</label>
+    <div class="camrow">
+      ${take}
+      <label class="camera alt">${icon('photo')}From gallery<input type="file" accept="image/&#42;" multiple data-photo="${tag}"></label>
+    </div>
+    <div class="thumbs" id="thumbs_${tag}"></div>
+    <div class="photoinfo" id="photo_${tag}"></div>`;
+}
+
+function renderThumbs(tag) {
+  if (tag === 'runback') { rbPhotosChanged(); rbThumbsFill(); return; } // runback delivery photos keep their own copy
+  if (tag === 'rbadd') { rbAddThumbs(); return; } // photos added to a sent runback
+  if (DRAFT) { DRAFT.phDirty = true; draftSoon(); }
+  progSoon();
+  const box = document.getElementById('thumbs_' + tag);
+  const info = document.getElementById('photo_' + tag);
+  if (!box) return;
+  box.innerHTML = PHOTOS[tag].map((ph, i) => `<div class="thumb"><img src="${ph.dataUrl}" alt=""><button type="button" data-act="unphoto" data-tag="${tag}" data-i="${i}" aria-label="Remove photo">✕</button></div>`).join('');
+  if (info) info.textContent = PHOTOS[tag].length ? `${PHOTOS[tag].length} photo${PHOTOS[tag].length === 1 ? '' : 's'} added` : '';
+}
+
+function renderForm(d) {
+  VIEW = 'form';
+  setChrome('form', 'Job report');
+  JOB = d;
+  JOB.phone = phoneStampsFor(d.key);
+  PHOTOS = { delay: [], damage: [], delivery: [], pickup: [] };
+  const j = d.job;
+  const work = j.delPu.indexOf('DEL') !== -1 ? ['Drop-off'] : j.delPu.indexOf('PU') !== -1 ? ['Pickup'] : [];
+  const size = d.crewCount ? (d.crewCount >= 6 ? '6+' : String(d.crewCount)) : '';
+  const names = d.crewNames.concat(d.otherNames);
+
+  app.innerHTML = `
+    <div style="height:16px"></div>
+    <div class="card" style="display:flex;flex-direction:column;gap:8px">
+      <div style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:${truckColor(j.vehicle)}"><span style="width:9px;height:9px;border-radius:50%;background:${truckColor(j.vehicle)}"></span>${esc(j.vehicle)} · ${esc(d.dayLabel)}</div>
+      <h2 style="margin:0">${esc(j.jobName)}</h2>
+      <div class="muted" style="font-size:14px">${/DEL/.test(j.delPu || '') ? 'Delivery' : /PU/.test(j.delPu || '') ? 'Pickup' : esc(j.delPu || '')} · #${esc(j.contract)} · ${esc((d.crewNames || []).join(', ') || j.crewText || '')}</div>
+      ${infoRows(j, true)}
+      ${flagsHtml(j.flags)}
+      ${d.status !== 'Pending' ? `<div class="note">A report was already sent for this job. Sending again will replace it.</div>` : ''}
+    </div>
+    ${d.handoff ? handoffHtml(d.handoff, d.key) : ''}
+    ${d.shared && !EDIT ? sharedHtml(d) : ''}
+    ${d.team ? `<div class="card teamshare"><h3 style="display:flex;align-items:center;gap:8px;margin-top:0">${icon('person')}One report for both teams</h3>
+      <div class="shr"><span class="dot" style="background:${truckColor(d.team.vehicle)}"></span><b>${esc(d.team.vehicle)}</b><span class="muted">${esc(d.team.crew)}</span></div>
+      ${d.team.decor.map((x) => `<div class="shr"><span class="dot" style="background:${truckColor(x.vehicle)}"></span><b>${esc(x.vehicle)}</b><span class="muted">${esc(x.crew)}</span></div>`).join('')}
+      <p class="muted" style="margin:8px 0 0">The truck and decor teams send this one report together, and both get credit for it. Either lead can update it after it’s sent.</p></div>` : ''}
+
+    <div class="errs" id="errs"></div>
+
+    <div class="card" id="sec-onsite">
+      <h3 style="display:flex;align-items:center;gap:8px">${icon('pin')}On site</h3>
+      <p class="muted" style="margin:0">Filled in from the Arrived and Leaving site taps. Fix a time here if you forgot to tap.</p>
+      ${timeField('siteArrive', 'Arrived on site')}
+      ${timeField('siteLeave', 'Left the site')}
+      <div class="calc" id="siteCalc"></div>
+    </div>
+
+    <div class="card">
+      ${SIGNED && !EDIT ? `<div class="asline">Filling out as <b>${esc(SIGNED)}</b></div>
+      <select id="by" hidden><option selected>${esc(SIGNED)}</option></select>` : `<label class="lbl">Who is filling this out?</label>
+      <select id="by">
+        <option value="">Choose your name…</option>
+        ${names.map((n) => `<option>${esc(n)}</option>`).join('')}
+      </select>`}
+      <div class="fullonly">
+      <label class="lbl">What did you do? <span class="muted">(pick all)</span></label>
+      ${chips('work', OPT.work, true, work)}
+      <label class="lbl">Crew size</label>
+      ${chips('crewSize', OPT.crewSize, false, size ? [size] : [])}
+      <label class="lbl">Site conditions <span class="muted">(pick all)</span></label>
+      ${chips('conditions', OPT.conditions, true)}
+      <label class="lbl">Did the job run long?</label>
+      ${chips('ranLong', OPT.ranLong, false)}
+      <label class="lbl">Anything go wrong? <span class="muted">(pick all)</span></label>
+      ${chips('outcome', OPT.outcome, true)}
+      </div>
+    </div>
+
+    <div class="card fullonly" id="sec-site">
+      <h3 style="display:flex;align-items:center;gap:8px">${icon('camera')}Job site photos</h3>
+      <p class="muted" style="margin:0">These protect Tentwell if a client disputes the setup or the condition of items.</p>
+      <div class="pts">${icon('trophy')}<span>Missing photos cost points for everyone on this truck.</span></div>
+      <div class="shot" id="shotDel" hidden>
+        <h4>Delivery / setup complete</h4>
+        <div class="muted">A wide shot of the finished setup, a shot that shows the count (chairs, tables, linens), and a close-up of anything damaged.</div>
+        ${photoField('delivery', 'Photos')}
+      </div>
+      <div class="shot" id="shotPu" hidden>
+        <h4>Pickup – on arrival</h4>
+        <div class="muted">Before you touch anything: a wide shot, a shot that shows the count, and a close-up of anything damaged or missing.</div>
+        ${photoField('pickup', 'Photos')}
+      </div>
+      <p class="muted" id="shotNone" style="margin:10px 0 0">Pick what you did above to see the photo steps.</p>
+      <button type="button" class="linkbtn" data-act="skipphoto" style="text-align:left;padding-left:0">Can’t take a photo?</button>
+      <div id="skipWrap" hidden>
+        ${chips('photoSkip', OPT.photoSkip, false)}
+      </div>
+    </div>
+
+    <div class="card sec delay" id="sec-delay" hidden>
+      <h3>Delay</h3>
+      <p class="muted">On site? Tap <b>Now</b> when the wait starts and again when it ends.</p>
+      ${timeField('delayStart', 'Delay started')}
+      ${timeField('delayEnd', 'Delay ended / able to start work')}
+      <div class="calc" id="delayCalc"></div>
+      <label class="lbl">What caused it?</label>
+      ${chips('delayReason', OPT.delayReason, false)}
+      <label class="lbl">Who or what was it on?</label>
+      ${chips('causedBy', OPT.causedBy, false)}
+      <label class="lbl">How many crew were waiting?</label>
+      ${chips('crewWaiting', OPT.crewWaiting, false)}
+      <label class="lbl">Client / venue contact on site <span class="muted">(optional)</span></label>
+      <input type="text" id="contact" placeholder="Name of who you talked to">
+      ${photoField('delay')}
+    </div>
+
+    <div class="card sec runback" id="sec-runback" hidden>
+      <h3>Runback</h3>
+      ${timeField('rbFound', 'Problem found')}
+      ${timeField('rbLeft', 'Runback left warehouse')}
+      ${timeField('rbArrived', 'Runback arrived on site')}
+      <div class="calc" id="rbCalc"></div>
+      <label class="lbl">Whose mistake was it? <span class="muted" style="font-weight:400">Tentwell = one of our departments · Client = the client changed or added something</span></label>
+      ${chips('rbCause', OPT.rbCause, false)}
+      <div id="rbTwBox" hidden>
+        <label class="lbl">What happened?</label>
+        ${chips('rbReason', OPT.rbReasonTw, false)}
+        <label class="lbl">Which departments does it trace back to? <span class="muted" style="font-weight:400">Tick every one that missed something</span></label>
+        ${chips('rbDept', OPT.rbDept.filter((d) => d !== 'Client'), true)}
+      </div>
+      <div id="rbClientBox" hidden>
+        <label class="lbl">What happened?</label>
+        ${chips('rbReasonC', OPT.rbReasonClient, false)}
+        <label class="lbl">What did the client say? <span class="muted" style="font-weight:400">Goes to the sales lead</span></label>
+        <textarea id="rbClientNote" rows="2" placeholder="e.g. Added 2 more tables when we got there"></textarea>
+        <label class="lbl">Bill the client for the trip?</label>
+        ${chips('rbBill', OPT.rbBill, false, ['Sales lead decides'])}
+      </div>
+      <label class="lbl">What items?</label>
+      <input type="text" id="rbItems" placeholder="e.g. (4) 8' banquet tables">
+      <label class="lbl">What kind of item? <span class="muted" style="font-weight:400">Tick every kind on the trip</span></label>
+      ${chips('rbItemType', OPT.rbItemType, true)}
+      <label class="lbl">Who ran it?</label>
+      ${chips('rbBy', OPT.rbBy, false)}
+    </div>
+
+    <div class="card sec damage" id="sec-damage" hidden>
+      <h3>Damaged / Missing</h3>
+      <label class="lbl">Item</label>
+      <input type="text" id="dmgItem" placeholder="e.g. Chiavari chair (gold)">
+      <label class="lbl">Quantity</label>
+      <input type="number" id="dmgQty" inputmode="numeric" min="1" value="1">
+      <label class="lbl">Damaged or missing?</label>
+      ${chips('dmgType', OPT.dmgType, false)}
+      <label class="lbl">Likely cause</label>
+      ${chips('dmgCause', OPT.dmgCause, false)}
+      ${photoField('damage')}
+    </div>
+
+    <div class="card">
+      <div class="fullonly">
+      <label class="lbl">Did the client ask for anything extra on site?</label>
+      ${chips('extra', OPT.extra, false, ['No'])}
+      <div id="extraWrap" hidden>
+        <label class="lbl">What did they ask for?</label>
+        <input type="text" id="extraDetails">
+      </div>
+      ${d.hasTent ? `<label class="lbl">Tent condition <span class="muted">(pick all)</span></label>
+      ${chips('tentQuality', OPT.tentQuality, true)}` : ''}
+      </div>
+      <label class="lbl">Anything else? <span class="muted">(optional)</span></label>
+      <textarea id="notes"></textarea>
+    </div>
+
+    ${/DEL/.test(j.delPu || '') ? `<div class="card fullonly">
+      <h3 style="display:flex;align-items:center;gap:8px">${icon('truck')}For the pickup team <span class="muted" style="font-size:13px;font-weight:500">(optional)</span></h3>
+      <label class="lbl" style="margin-top:4px">Extra equipment left on site</label>
+      <input type="text" id="extraLeft" placeholder="e.g. 2 extra sandbags by the tent">
+      <label class="lbl">Note for the pickup crew</label>
+      <textarea id="pickupNote" placeholder="Anything they should know: access, gate code, where items are stored…"></textarea>
+    </div>` : ''}
+
+    <div class="actionbar"><div id="prog"></div><button class="big" id="submitBtn" data-act="submit">Send report</button></div>
+    <button class="linkbtn" data-act="notdone">Didn’t get to this job</button>
+    <div class="card" id="ndWrap" hidden>
+      <h3>Why not?</h3>
+      ${chips('notDone', OPT.notDone, false)}
+      <div style="height:14px"></div>
+      <button class="big grey" id="ndBtn" data-act="submit-notdone">Mark as not done</button>
+    </div>
+    <button class="linkbtn" data-act="jobs">← Back to jobs</button>`;
+
+  Object.keys(d.stamps || {}).forEach((f) => {
+    const input = document.getElementById(f);
+    if (input) { input.value = d.stamps[f]; setNote(f); }
+  });
+  Object.keys(JOB.phone).forEach((f) => {
+    const input = document.getElementById(f);
+    if (input && !input.value) { input.value = JOB.phone[f]; setNote(f); }
+  });
+  // A delay started from the job card: tick "Delay" so its section is open with the times filled in.
+  if (!EDIT && $('#delayStart') && $('#delayStart').value && vals('outcome').indexOf('Delay') === -1) setChips('outcome', vals('outcome').filter((x) => x !== 'All good').concat(['Delay']));
+  syncSections();
+  updateCalc();
+  window.scrollTo(0, 0);
+}
+
+/* ---------- Chips & sections ---------- */
+function vals(group) {
+  return Array.from(document.querySelectorAll(`[data-group="${group}"] .chip.on`)).map((c) => c.dataset.val);
+}
+const one = (group) => vals(group)[0] || '';
+
+function onChip(btn) {
+  const g = btn.parentElement;
+  if (String(g.dataset.group || '').indexOf('adjAct') === 0) {
+    g.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', c === btn));
+    const box = g.closest('.adjedit');
+    if (box) {
+      box.querySelector('.adjitems').hidden = btn.dataset.val === 'Don’t count this day';
+      const l = box.querySelector('.adjitemsl');
+      if (l) l.textContent = btn.dataset.val === 'Take points' ? 'Take points for' : 'Give credit for';
+    }
+    return;
+  }
+  if (g.dataset.multi === 'true') {
+    btn.classList.toggle('on');
+    if (g.dataset.group === 'outcome') {
+      const good = g.querySelector('[data-val="All good"]');
+      if (btn === good && btn.classList.contains('on')) {
+        g.querySelectorAll('.chip').forEach((c) => { if (c !== good) c.classList.remove('on'); });
+      } else if (btn !== good) {
+        good.classList.remove('on');
+      }
+    }
+  } else {
+    g.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', c === btn));
+  }
+  if (g.dataset.group === 'rbCause') { if (VIEW === 'runback') { rbCollect(); rbSaveDraft(); renderRunback(); return; } rbCauseShow(); }
+  if (VIEW === 'runback') { rbSync(); return; }
+  syncSections();
+}
+
+/** Tentwell or Client runback: shows that cause's reasons (and departments for Tentwell). */
+function rbCause() { return one('rbCause') || ''; }
+function rbCauseShow() {
+  const c = rbCause();
+  const a = $('#rbTwBox'), k = $('#rbClientBox');
+  if (a) a.hidden = c !== 'Tentwell';
+  if (k) k.hidden = c !== 'Client';
+}
+
+/* ---------- Shared jobs: two trucks, one full report ---------- */
+function reportMode() { const m = $('#reportMode'); return m && m.value === 'times' ? 'times' : 'full'; }
+function sharedHtml(d) {
+  const sh = d.shared;
+  const fullBy = sh.fullBy;
+  const mode = fullBy ? 'times' : 'full';
+  const ph = (o) => { const n = (o.del || 0) + (o.pu || 0); return n ? ` · ${n} photo${n === 1 ? '' : 's'}` : ''; };
+  const row = (o) => `<div class="shr"><span class="dot" style="background:${truckColor(o.vehicle)}"></span><b>${esc(o.vehicle)}</b>
+    <span class="muted">${o.sent === 'full' ? `sent the full report${o.at ? ' at ' + esc(o.at) : ''}${o.by ? ' (' + esc(o.by) + ')' : ''}${ph(o)}` : o.sent === 'times' ? `sent their times${o.at ? ' at ' + esc(o.at) : ''}` : 'hasn’t sent yet'}</span></div>`;
+  return `<div class="card shared">
+    <h3 style="display:flex;align-items:center;gap:8px;margin-top:0">${icon('truck')}${sh.others.length === 1 ? 'Another truck is' : 'Other trucks are'} on this job</h3>
+    ${sh.others.map(row).join('')}
+    <p class="muted" style="margin:8px 0 10px">You work this job as a team: the report and photos count for every truck on it. ${fullBy ? `${esc(fullBy)} already sent them, so you just need your times. Send a full report too only if you have something they didn’t capture.` : 'One truck sends the full report and photos; the others just send their own times.'}</p>
+    <input type="hidden" id="reportMode" value="${mode}">
+    <div class="seg" role="group" aria-label="What to send">
+      <button type="button" class="${mode === 'full' ? 'on' : ''}" data-act="rmode" data-m="full">Full report</button>
+      <button type="button" class="${mode === 'times' ? 'on' : ''}" data-act="rmode" data-m="times">Our times only</button></div>
+    ${fullBy ? '' : `<p class="muted" style="font-size:13px;margin:8px 0 0">Decide with the other crew who sends the full report. If nobody does, every truck on the job loses the report and photo points.</p>`}
+  </div>`;
+}
+function applyMode() {
+  const times = reportMode() === 'times';
+  document.querySelectorAll('.fullonly').forEach((el) => { el.hidden = times; });
+  document.querySelectorAll('[data-act="rmode"]').forEach((b) => b.classList.toggle('on', b.dataset.m === reportMode()));
+  const btn = $('#submitBtn');
+  if (btn) btn.textContent = times ? 'Send our times' : 'Send report';
+  if (times) ['sec-delay', 'sec-runback', 'sec-damage'].forEach((id) => { const el = document.getElementById(id); if (el) el.hidden = true; });
+}
+
+function syncSections() {
+  if (reportMode() === 'times') { applyMode(); return; }
+  const out = vals('outcome');
+  const show = (id, on) => { const el = document.getElementById(id); if (el) el.hidden = !on; };
+  show('sec-delay', out.indexOf('Delay') !== -1);
+  show('sec-runback', out.indexOf('Runback') !== -1);
+  show('sec-damage', out.indexOf('Damaged / Missing') !== -1);
+  show('extraWrap', one('extra') === 'Yes');
+  const work = vals('work');
+  const del = work.indexOf('Drop-off') !== -1 || work.indexOf('Setup') !== -1;
+  const pu = work.indexOf('Pickup') !== -1 || work.indexOf('Teardown') !== -1;
+  show('shotDel', del);
+  show('shotPu', pu);
+  show('shotNone', !del && !pu);
+  show('noFuelWrap', one('fueled') === 'No');
+  show('uniformWrap', one('uniform') === 'No');
+  show('fuelPhotoWrap', one('fueled') === 'Yes');
+  if ($('#reportMode')) applyMode();
+}
+
+/* ---------- Times ---------- */
+function diffMin(a, b) {
+  if (!a || !b) return null;
+  const [ah, am] = a.split(':').map(Number);
+  const [bh, bm] = b.split(':').map(Number);
+  let d = (bh * 60 + bm) - (ah * 60 + am);
+  if (d < 0) d += 1440;
+  return d;
+}
+function fmt12(t) {
+  if (!t) return '';
+  let [h, m] = t.split(':').map(Number);
+  const ap = h >= 12 ? 'PM' : 'AM';
+  h = h % 12 || 12;
+  return `${h}:${pad(m)} ${ap}`;
+}
+function fmtMin(n) { return n >= 60 ? `${Math.floor(n / 60)} hr ${n % 60} min` : `${n} min`; }
+
+function updateCalc() {
+  const sc = $('#siteCalc');
+  if (sc) {
+    const sm = diffMin($('#siteArrive').value, $('#siteLeave').value);
+    sc.textContent = sm == null ? '' : `On site: ${fmtMin(sm)}`;
+    sc.hidden = sm == null;
+  }
+  const dc = $('#delayCalc'), rc = $('#rbCalc');
+  if (!dc || !rc) return;
+  const dm = diffMin($('#delayStart').value, $('#delayEnd').value);
+  dc.textContent = dm == null ? '' : `Delay: ${fmtMin(dm)}`;
+  const wait = diffMin($('#rbFound').value, $('#rbArrived').value);
+  const trip = diffMin($('#rbLeft').value, $('#rbArrived').value);
+  const parts = [];
+  if (wait != null) parts.push(`Crew waited ${fmtMin(wait)}`);
+  if (trip != null) parts.push(`Trip ${fmtMin(trip)}`);
+  rc.textContent = parts.join(' · ');
+}
+
+function setNote(field) {
+  const input = document.getElementById(field);
+  const note = document.getElementById(field + '_note');
+  if (!input || !note) return;
+  const stamped = JOB && JOB.stamps && JOB.stamps[field];
+  const phone = JOB && JOB.phone && JOB.phone[field];
+  if (phone && input.value === phone && !(stamped && input.value === stamped)) {
+    note.className = 'stamp live';
+    note.textContent = `✓ Tapped at ${fmt12(phone)} (phone clock, no signal)`;
+  } else if (stamped && input.value === stamped) {
+    note.className = 'stamp live';
+    note.textContent = `✓ Stamped live at ${fmt12(stamped)}`;
+  } else if (stamped && input.value) {
+    note.className = 'stamp hand';
+    note.textContent = `Changed by hand (live stamp was ${fmt12(stamped)})`;
+  } else {
+    note.className = 'stamp';
+    note.textContent = '';
+  }
+}
+
+async function stampNow(field, btn) {
+  // Instant: the time goes in now from the phone clock and is sent in the background.
+  const t = nowHHMM();
+  JOB.stamps = JOB.stamps || {};
+  if (isOffline()) { JOB.phone = JOB.phone || {}; JOB.phone[field] = t; } else JOB.stamps[field] = t;
+  setPhoneStamp(JOB.key, field, t);
+  sendTap(JOB.key, field, t);
+  document.getElementById(field).value = t;
+  setNote(field);
+  btn.disabled = false;
+  btn.textContent = 'Now';
+  updateCalc();
+  updateTruckCalc();
+  draftSoon();
+  progSoon();
+}
+
+/* ---------- Photos ---------- */
+/* ---------- In-app camera (Android) ---------- */
+let CAM = null; // { tag, stream, track, shots, torch }
+async function openCam(tag) {
+  closeCam();
+  const sheet = document.createElement('div');
+  sheet.className = 'camsheet';
+  sheet.setAttribute('role', 'dialog');
+  sheet.setAttribute('aria-label', 'Camera');
+  sheet.innerHTML = `<video playsinline autoplay muted></video><div class="camflash"></div>
+    <div class="camtop"><button type="button" class="camx" data-act="camclose" aria-label="Close camera">${icon('x')}</button><span class="camcount" aria-live="polite"></span><button type="button" class="camtorch" data-act="camtorch" aria-label="Flashlight" hidden>${icon('bolt')}</button></div>
+    <div class="cammsg" hidden></div>
+    <div class="cambar"><div class="camlast"></div><button type="button" class="shutter" data-act="camshot" aria-label="Take photo"><span></span></button><button type="button" class="camdone" data-act="camclose">Done</button></div>`;
+  document.body.appendChild(sheet);
+  CAM = { tag, sheet, stream: null, track: null, shots: 0, torch: false };
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    if (!CAM || CAM.sheet !== sheet) { stream.getTracks().forEach((t) => t.stop()); return; }
+    CAM.stream = stream;
+    CAM.track = stream.getVideoTracks()[0];
+    const v = sheet.querySelector('video');
+    v.srcObject = stream;
+    await v.play().catch(() => {});
+    try { const caps = CAM.track.getCapabilities ? CAM.track.getCapabilities() : {}; if (caps.torch) sheet.querySelector('.camtorch').hidden = false; } catch (e) {}
+  } catch (e) {
+    /* Camera blocked or not available: offer the phone's camera and gallery right here (a direct tap is needed to open them). */
+    const msg = sheet.querySelector('.cammsg');
+    msg.hidden = false;
+    msg.innerHTML = `<p>${e && e.name === 'NotAllowedError' ? 'The camera isn’t allowed for Tentwell Crew.' : 'The camera couldn’t start.'} Use your phone’s camera instead:</p>
+      <label class="camera">${icon('camera')}Phone camera<input type="file" accept="image/&#42;" capture="environment" data-photo="${tag}"></label>
+      <label class="camera alt">${icon('photo')}From gallery<input type="file" accept="image/&#42;" multiple data-photo="${tag}"></label>
+      ${e && e.name === 'NotAllowedError' ? '<p class="small">To use the built-in camera next time: tap the lock or ⋮ menu → Site settings → Camera → Allow.</p>' : ''}`;
+    sheet.querySelector('.shutter').disabled = true;
+    sheet.classList.add('nocam');
+    sheet.querySelector('.camdone').textContent = 'Close';
+  }
+}
+function camShot() {
+  if (!CAM || !CAM.stream) return;
+  const v = CAM.sheet.querySelector('video');
+  if (!v.videoWidth) return;
+  const s = Math.min(1, 1280 / Math.max(v.videoWidth, v.videoHeight));
+  const c = document.createElement('canvas');
+  c.width = Math.round(v.videoWidth * s);
+  c.height = Math.round(v.videoHeight * s);
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  const dataUrl = c.toDataURL('image/jpeg', 0.72);
+  PHOTOS[CAM.tag] = PHOTOS[CAM.tag] || [];
+  PHOTOS[CAM.tag].push({ tag: CAM.tag, dataUrl, takenAt: Date.now() });
+  renderThumbs(CAM.tag);
+  if (DRAFT) { clearTimeout(DRAFT.timer); saveDraft(); } // keep it safe right away
+  CAM.shots++;
+  const f = CAM.sheet.querySelector('.camflash');
+  f.classList.remove('go'); void f.offsetWidth; f.classList.add('go');
+  CAM.sheet.querySelector('.camlast').innerHTML = `<img src="${dataUrl}" alt="Last photo">`;
+  CAM.sheet.querySelector('.camcount').textContent = `${CAM.shots} photo${CAM.shots === 1 ? '' : 's'} taken`;
+  CAM.sheet.querySelector('.camdone').textContent = `Done (${CAM.shots})`;
+  try { if (navigator.vibrate) navigator.vibrate(15); } catch (e) {}
+}
+async function camTorch() {
+  if (!CAM || !CAM.track) return;
+  CAM.torch = !CAM.torch;
+  try { await CAM.track.applyConstraints({ advanced: [{ torch: CAM.torch }] }); } catch (e) { CAM.torch = false; }
+  CAM.sheet.querySelector('.camtorch').classList.toggle('on', CAM.torch);
+}
+function closeCam() {
+  if (!CAM) return;
+  if (CAM.stream) CAM.stream.getTracks().forEach((t) => t.stop());
+  if (CAM.sheet) CAM.sheet.remove();
+  CAM = null;
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden && CAM && CAM.stream) closeCam(); });
+
+/* If the phone's camera app makes Android reload the page, reopen the form the person was on (their answers and earlier photos are in the draft). */
+let LAST_FORM = null;
+function markCameraOut() { if (LAST_FORM) save('twResume', Object.assign({ at: Date.now() }, LAST_FORM)); }
+function resumeAfterCamera() {
+  let r = read('twResume', null), cam = true;
+  try { localStorage.removeItem('twResume'); } catch (e) {}
+  if (!r || !r.at || Date.now() - r.at > 15 * 60000) {
+    // Like Google Docs: if the app was closed (or the phone killed it) while a report or time sheet was open with
+    // unsent answers, open that same form again with everything that was typed.
+    r = read('twOpenForm', null); cam = false;
+    if (!r || !r.at || Date.now() - r.at > OPEN_FORM_HOURS * 3600000) return false;
+    const id = r.kind === 'report' ? draftId('report', r.key) : r.kind === 'truck' ? draftId('truck', r.dkey) : '';
+    if (id && !read(id, null)) return false;
+    if (r.kind === 'rbadd' && !r.rec) return false;
+  }
+  if (cam) setTimeout(() => toast('Reopened the form you were on. Your answers and earlier photos are saved. Take the last photo again if it’s missing.'), 1200);
+  if (r.kind === 'runback') openRunback(); else if (r.kind === 'rbadd') openRbAdd(r.rec); else if (r.kind === 'truck') openTruck(r.date, r.veh); else openJob(r.key);
+  return true;
+}
+document.addEventListener('pointerdown', (e) => { const l = e.target.closest && e.target.closest('label.camera'); if (l && l.querySelector('input[capture]')) markCameraOut(); }, true);
+
+function resizeImage(file, max) {
+  if (window.createImageBitmap) {
+    /* lighter on memory than <img> for big phone photos */
+    return createImageBitmap(file).then((bm) => {
+      const s = Math.min(1, max / Math.max(bm.width, bm.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(bm.width * s);
+      c.height = Math.round(bm.height * s);
+      c.getContext('2d').drawImage(bm, 0, 0, c.width, c.height);
+      if (bm.close) bm.close();
+      return c.toDataURL('image/jpeg', 0.7);
+    }).catch(() => resizeImageEl(file, max));
+  }
+  return resizeImageEl(file, max);
+}
+function resizeImageEl(file, max) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const s = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * s);
+      c.height = Math.round(img.height * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/jpeg', 0.7));
+    };
+    img.onerror = reject;
+    img.src = url;
+  });
+}
+
+async function onPhotos(input) {
+  try { localStorage.removeItem('twResume'); } catch (e) {}
+  const inCam = !!input.closest('.camsheet');
+  const tag = input.dataset.photo;
+  const info = document.getElementById('photo_' + tag);
+  info.textContent = 'Preparing photo…';
+  try {
+    PHOTOS[tag] = PHOTOS[tag] || [];
+    for (const f of Array.from(input.files || [])) {
+      PHOTOS[tag].push({ tag, dataUrl: await resizeImage(f, 1280), takenAt: f.lastModified || Date.now() });
+    }
+    renderThumbs(tag);
+    if (inCam) closeCam();
+  } catch (e) {
+    info.textContent = 'Couldn’t read that photo. Try taking it again.';
+  }
+  input.value = '';
+}
+
+/* ---------- Drafts: unsent report and time sheet answers survive a dead phone or a reload ---------- */
+const DRAFT_DAYS = 3;
+const OPEN_FORM_HOURS = 12;
+/** Remembers which form is open, so reopening the app goes straight back to it (cleared when you leave the form). */
+function markOpenForm(view) {
+  if (['form', 'truck', 'runback', 'rbadd'].indexOf(view) !== -1) { setTimeout(() => { if (LAST_FORM && VIEW === view) save('twOpenForm', Object.assign({ at: Date.now() }, LAST_FORM)); }, 0); return; }
+  if (['camera', 'pin', 'loading', ''].indexOf(view) !== -1) return;
+  try { localStorage.removeItem('twOpenForm'); } catch (e) {}
+}
+function autosaveLine(at) {
+  const el = document.getElementById('autosave');
+  if (!el) return;
+  el.innerHTML = `${icon('check')}<span>${at ? 'Saved on this phone · ' + esc(fmtClockMs(at)) : 'Saves on this phone as you type'}</span>`;
+}
+let DRAFT = null; // { id, kind, base, rerender, timer, phDirty }
+function draftId(kind, key) { return 'twDraft:' + kind + ':' + key; }
+function formSnap() {
+  const s = { v: {}, c: {} };
+  app.querySelectorAll('input[id], textarea[id], select[id]').forEach((el) => {
+    if (el.type === 'file' || el.type === 'password' || el.type === 'checkbox' || el.type === 'radio') return;
+    s.v[el.id] = el.value;
+  });
+  app.querySelectorAll('.chips[data-group]').forEach((g) => { s.c[g.dataset.group] = vals(g.dataset.group); });
+  return s;
+}
+function photoCount() { return Object.keys(PHOTOS).reduce((n, k) => n + (PHOTOS[k] || []).length, 0); }
+/** Called after a report or time sheet form is drawn: restores saved answers, then watches for changes. */
+async function startDraft(kind, key, rerender) {
+  DRAFT = null;
+  if (EDIT || !key) return;
+  const id = draftId(kind, key);
+  const d = { id, kind, base: formSnap(), rerender, timer: 0, phDirty: false };
+  DRAFT = d;
+  const line = document.createElement('div');
+  line.id = 'autosave'; line.className = 'autosave';
+  const top = app.querySelector('.card, section');
+  if (top) top.parentNode.insertBefore(line, top); else app.prepend(line);
+  autosaveLine(0);
+  const saved = read(id, null);
+  if (!saved || !saved.savedAt || Date.now() - saved.savedAt > DRAFT_DAYS * 86400000) { if (saved) clearDraft(id); return; }
+  autosaveLine(saved.savedAt);
+  Object.keys(saved.v || {}).forEach((k) => setVal(k, saved.v[k]));
+  Object.keys(saved.c || {}).forEach((g) => setChips(g, saved.c[g]));
+  if (saved.photos) {
+    const ph = await idbGet('draftph:' + id);
+    if (DRAFT !== d) return;
+    if (ph) Object.keys(ph).forEach((t) => { if (PHOTOS[t]) { PHOTOS[t] = ph[t] || []; renderThumbs(t); } });
+  }
+  syncSections();
+  updateCalc();
+  updateTruckCalc();
+  ['siteArrive', 'siteLeave', 'delayStart', 'delayEnd', 'rbFound', 'rbLeft', 'rbArrived', 'timeOut', 'timeIn'].forEach((f) => setNote(f));
+  const n = photoCount();
+  const box = document.createElement('div');
+  box.className = 'draftnote';
+  box.innerHTML = `${icon('check')}<span>Picked up where you left off: answers from ${esc(fmtClockMs(saved.savedAt))}${n ? ` and ${n} photo${n === 1 ? '' : 's'}` : ''}. Nothing has been sent yet.</span><button type="button" class="linkbtn" data-act="draftreset">Start over</button>`;
+  line.parentNode.insertBefore(box, line);
+}
+function draftSoon() {
+  if (!DRAFT || (VIEW !== 'form' && VIEW !== 'truck')) return;
+  clearTimeout(DRAFT.timer);
+  DRAFT.timer = setTimeout(saveDraft, 300);
+}
+async function saveDraft() {
+  const d = DRAFT;
+  if (!d || (VIEW !== 'form' && VIEW !== 'truck')) return;
+  clearTimeout(d.timer);
+  const now = formSnap();
+  const out = { savedAt: Date.now(), v: {}, c: {}, photos: photoCount() > 0 };
+  let changed = out.photos;
+  Object.keys(now.v).forEach((k) => { if (now.v[k] !== d.base.v[k]) { out.v[k] = now.v[k]; changed = true; } });
+  Object.keys(now.c).forEach((g) => { if (now.c[g].join('|') !== (d.base.c[g] || []).join('|')) { out.c[g] = now.c[g]; changed = true; } });
+  if (!changed) { clearDraft(d.id); return; }
+  const hadPhotos = !!read(d.id, {}).photos;
+  save(d.id, out);
+  autosaveLine(out.savedAt);
+  const of = read('twOpenForm', null); if (of) { of.at = out.savedAt; save('twOpenForm', of); }
+  if (d.phDirty || (out.photos && !hadPhotos)) {
+    d.phDirty = false;
+    if (!out.photos) { idbDel('draftph:' + d.id); return; }
+    const ok = await idbPut('draftph:' + d.id, JSON.parse(JSON.stringify(PHOTOS)));
+    if (!ok && DRAFT === d) { out.photos = false; save(d.id, out); }
+  }
+}
+function clearDraft(id) {
+  try { localStorage.removeItem(id); } catch (e) {}
+  idbDel('draftph:' + id);
+}
+function finishDraft() {
+  if (!DRAFT) return;
+  clearTimeout(DRAFT.timer);
+  clearDraft(DRAFT.id);
+  DRAFT = null;
+}
+function draftHasAnswers() { return !!(DRAFT && read(DRAFT.id, null)); }
+/** Removes drafts older than a few days (and their photos). Runs once at start-up. */
+function pruneDrafts() {
+  try {
+    const old = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.indexOf('twDraft:') === 0) { const v = read(k, null); if (!v || !v.savedAt || Date.now() - v.savedAt > DRAFT_DAYS * 86400000) old.push(k); }
+    }
+    old.forEach(clearDraft);
+  } catch (e) {}
+}
+['input', 'change'].forEach((t) => document.addEventListener(t, draftSoon, true));
+document.addEventListener('click', () => setTimeout(draftSoon, 0), true);
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveDraft(); });
+window.addEventListener('pagehide', () => { saveDraft(); });
+document.addEventListener('freeze', () => { saveDraft(); });
+window.addEventListener('blur', () => { saveDraft(); });
+setTimeout(pruneDrafts, 5000);
+const drawReportForm = renderForm;
+renderForm = function (d) { LAST_FORM = { kind: 'report', key: d.key }; drawReportForm(d); startDraft('report', d.key, () => renderForm(d)).then(updateProgress); updateProgress(); };
+const drawTruckForm = renderTruckForm;
+renderTruckForm = function (d) { LAST_FORM = { kind: 'truck', date: d.dateKey, veh: d.vehicle, dkey: d.key || (d.dateKey + '|' + d.vehicle) }; drawTruckForm(d); startDraft('truck', d.key || (d.dateKey + '|' + d.vehicle), () => renderTruckForm(d)).then(updateProgress); updateProgress(); };
+
+/* ---------- Form progress ---------- */
+/* What's still needed on the open report or time sheet, in screen order. Mirrors the checks done on Send. */
+function formSteps() {
+  const v = (id) => { const el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; };
+  const chip = (g) => vals(g).length > 0;
+  const grp = (g) => document.querySelector(`.chips[data-group="${g}"]`);
+  const steps = [];
+  const add = (label, done, el) => steps.push({ label, done: !!done, el: typeof el === 'string' ? document.getElementById(el) : el });
+  if (VIEW === 'form') {
+    if (EDIT) return [];
+    add('Who is filling this out', v('by'), 'by');
+    add('Arrived on site', v('siteArrive'), 'siteArrive');
+    if (reportMode() === 'times') return steps;
+    if (JOB && JOB.hasTent && grp('tentQuality')) add('Tent condition', chip('tentQuality'), grp('tentQuality'));
+    add('What you did', chip('work'), grp('work'));
+    add('Crew size', chip('crewSize'), grp('crewSize'));
+    add('Site conditions', chip('conditions'), grp('conditions'));
+    add('Ran long?', chip('ranLong'), grp('ranLong'));
+    add('Anything go wrong?', chip('outcome'), grp('outcome'));
+    const out = vals('outcome');
+    if (out.indexOf('Delay') !== -1) add('Delay details', v('delayStart') && v('delayEnd') && chip('delayReason') && chip('causedBy') && chip('crewWaiting'), 'sec-delay');
+    if (out.indexOf('Runback') !== -1) add('Runback details', v('rbFound') && v('rbArrived') && chip('rbCause') && (rbCause() === 'Client' ? chip('rbReasonC') : chip('rbReason') && chip('rbDept')) && chip('rbBy'), 'sec-runback');
+    if (out.indexOf('Damaged / Missing') !== -1) add('Damage details', v('dmgItem') && chip('dmgType') && chip('dmgCause'), 'sec-damage');
+    const work = vals('work');
+    const skip = chip('photoSkip');
+    if (work.indexOf('Drop-off') !== -1 || work.indexOf('Setup') !== -1) add('Delivery photo', skip || (PHOTOS.delivery || []).length, 'shotDel');
+    if (work.indexOf('Pickup') !== -1 || work.indexOf('Teardown') !== -1) add('Pickup photo', skip || (PHOTOS.pickup || []).length, 'shotPu');
+  } else if (VIEW === 'truck') {
+    add('Driver', v('driver'), 'driver');
+    add('Time out', v('timeOut'), 'timeOut');
+    add('Mileage out', milesNum(v('mileageOut')) != null, 'mileageOut');
+    if (v('timeIn') || v('mileageIn')) {
+      add('Time back', v('timeIn'), 'timeIn');
+      add('Mileage in', milesNum(v('mileageIn')) != null, 'mileageIn');
+      const f = one('fueled');
+      const had = TRUCK && TRUCK.log;
+      add('Fuel', f && (f === 'Yes' ? ((PHOTOS.fuel || []).length || (had && had.hasFuelPhoto)) : chip('noFuel')), grp('fueled'));
+      add('Back of truck photo', (PHOTOS.truckBack || []).length || (had && had.hasBackPhoto) || chip('truckSkip'), 'thumbs_truckBack');
+    }
+  }
+  return steps;
+}
+let PROG_T = 0;
+function progSoon() { clearTimeout(PROG_T); PROG_T = setTimeout(updateProgress, 120); }
+function updateProgress() {
+  const box = $('#prog');
+  if (!box || (VIEW !== 'form' && VIEW !== 'truck')) return;
+  const steps = formSteps();
+  if (!steps.length) { box.innerHTML = ''; return; }
+  const done = steps.filter((x) => x.done).length;
+  const next = steps.find((x) => !x.done);
+  const pct = Math.round((done / steps.length) * 100);
+  box.innerHTML = `<button type="button" class="prog${next ? '' : ' ok'}" data-act="nextstep" aria-label="${done} of ${steps.length} done${next ? '. Next: ' + esc(next.label) : ''}">
+    <span class="pbar"><i style="width:${pct}%"></i></span>
+    <span class="ptext">${next ? `<b>${done} of ${steps.length}</b> · Next: ${esc(next.label)}` : `${icon('check')}<b>All set</b> · ready to ${VIEW === 'truck' ? 'save' : 'send'}`}</span></button>`;
+}
+function goNextStep() {
+  const next = formSteps().find((x) => !x.done);
+  if (!next || !next.el) return;
+  const target = next.el.closest('.card, .shot') || next.el;
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  target.classList.remove('flash'); void target.offsetWidth; target.classList.add('flash');
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(next.el.tagName) && next.el.type !== 'time') setTimeout(() => next.el.focus({ preventScroll: true }), 350);
+}
+['input', 'change'].forEach((t) => document.addEventListener(t, progSoon, true));
+document.addEventListener('click', () => setTimeout(progSoon, 0), true);

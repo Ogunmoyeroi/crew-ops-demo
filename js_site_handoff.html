@@ -1,0 +1,196 @@
+/* ---------- Delivery -> pickup handoff ---------- */
+function handoffHtml(hs, key) {
+  if (!hs) return '';
+  const list = Array.isArray(hs) ? hs : [hs];
+  if (!list.length) return '';
+  const part = (h) => {
+    const rows = [
+      h.note ? `<div><b>Note:</b> ${esc(h.note)}</div>` : '',
+      h.extraLeft ? `<div><b>Extra left on site:</b> ${esc(h.extraLeft)}</div>` : '',
+      h.tent ? `<div><b>Tent:</b> ${esc(h.tent)}</div>` : '',
+      h.damage ? `<div><b>Broken / missing:</b> ${esc(h.damage)}</div>` : '',
+      h.notes ? `<div><b>Other notes:</b> ${esc(h.notes)}</div>` : '',
+    ].filter(Boolean).join('');
+    return `<div class="hpart"><div class="muted" style="font-size:13px;margin-bottom:${rows ? '4px' : '0'}">${esc(h.label)}${h.vehicle ? ' · <b style="color:var(--ink)">' + esc(h.vehicle) + '</b>' : ''}${h.crew ? ' · ' + esc(h.crew) : ''}</div>
+      ${rows || '<div class="muted">No notes left.</div>'}</div>`;
+  };
+  const n = list.reduce((s, h) => s + (Number(h.photos) || 0), 0);
+  const btn = n && key ? `<button class="hophotos" data-act="hophotos" data-key="${esc(key)}">${icon('camera')}<span><b>See the delivery photos</b><small>${n} photo${n === 1 ? '' : 's'} from the drop-off, for reference</small></span>${icon('chevR', 'chev')}</button>` : '';
+  return `<div class="handoff"><div class="hh">${icon('truck')}From the delivery ${list.length > 1 ? 'teams' : 'team'}</div>${list.map(part).join('')}${btn}</div>`;
+}
+/* The delivery team's photos for the pickup crew: a grid of small previews, tap one to see it full size. */
+async function handoffPhotos(key) {
+  const el = mvShell('Delivery photos');
+  try {
+    const r = await callT('getHandoffPhotos', 60000, PIN, key);
+    if (!MV || MV.el !== el) return;
+    const P = (r && r.photos) || [];
+    if (!P.length) { el.querySelector('.phvimg').innerHTML = '<span class="phvload">No photos on the delivery report.</span>'; return; }
+    const grid = () => `<div class="howrap"><div class="hogrid">${P.map((p, n) => `<button class="hothumb" data-n="${n}">${p.thumb ? `<img src="${p.thumb}" alt="${esc(p.label)} photo ${n + 1}">` : `<span>${esc(p.label)}</span>`}<small>${esc(p.label)}</small></button>`).join('')}</div>
+      <p class="hometa">${esc(P[0].date)} · ${esc([...new Set(P.map((p) => p.vehicle))].join(' + '))}</p></div>`;
+    const box = el.querySelector('.phvimg');
+    box.innerHTML = grid();
+    box.onclick = async (e) => {
+      const back = e.target.closest('.hoback');
+      if (back) { box.innerHTML = grid(); return; }
+      const nav = e.target.closest('[data-go]');
+      const t = e.target.closest('.hothumb');
+      const n = nav ? Number(nav.dataset.go) : t ? Number(t.dataset.n) : -1;
+      if (n < 0 || n >= P.length) return;
+      const p = P[n];
+      box.innerHTML = `<div class="hofull"><div class="hobar"><button class="sbtn gray hoback">${icon('chevL')}All photos</button><span>${n + 1} of ${P.length} · ${esc(p.label)}</span>
+        <span><button class="sbtn gray" data-go="${n - 1}"${n ? '' : ' disabled'} aria-label="Previous photo">${icon('chevL')}</button><button class="sbtn gray" data-go="${n + 1}"${n < P.length - 1 ? '' : ' disabled'} aria-label="Next photo">${icon('chevR')}</button></span></div>
+        <div class="hoimg">${p.thumb ? `<img src="${p.thumb}" alt="" class="blur">` : ''}<span class="phvload">Loading…</span></div></div>`;
+      try {
+        const f = await callT('getHandoffPhoto', 45000, PIN, key, p.vk, p.i);
+        const im = box.querySelector('.hoimg');
+        if (im && MV && MV.el === el) im.innerHTML = f.ok ? `<img src="${f.data}" alt="${esc(p.label)} photo">` : `<span class="phvload">${esc(f.message)}</span>`;
+      } catch (x) { const im = box.querySelector('.hoimg'); if (im) im.innerHTML = `<span class="phvload">${isNetErr(x) ? 'No signal. Try again when you have signal.' : 'The photo couldn’t load.'}</span>`; }
+    };
+  } catch (e) {
+    if (MV && MV.el === el) el.querySelector('.phvload').textContent = isNetErr(e) ? 'No signal. The photos load when you have signal.' : 'The photos couldn’t load.';
+  }
+}
+
+/* ---------- On-site arrive / leave ---------- */
+function siteTimes(j) {
+  const ph = phoneStampsFor(j.key);
+  const s = j.site || {};
+  return { arrive: s.arrive || ph.siteArrive || '', leave: s.leave || ph.siteLeave || '' };
+}
+function siteRow(j) {
+  const t = siteTimes(j);
+  const today = OFFSET === 0;
+  if (!t.arrive && !today) return '';
+  if (!t.arrive) {
+    return `<div class="siterow"><div class="st">Tap when you pull up to the site</div>
+      <button class="sbtn fill" data-act="site" data-key="${esc(j.key)}" data-field="siteArrive">Arrived</button></div>`;
+  }
+  if (!t.leave) {
+    return `<div class="siterow"><div class="st">On site since <b>${fmt12(t.arrive)}</b>${today && j.status !== 'Completed' && can('siteundo') ? `<button class="linkbtn siteundo" data-act="siteundo" data-key="${esc(j.key)}">Not there yet?</button>` : ''}</div>
+      ${today ? `<button class="sbtn fill" data-act="site" data-key="${esc(j.key)}" data-field="siteLeave">Leaving site</button>` : ''}</div>`;
+  }
+  const m = diffMin(t.arrive, t.leave);
+  return `<div class="siterow"><div class="st"><span class="ok">✓ On site</span> ${fmt12(t.arrive)} – ${fmt12(t.leave)}${m != null ? ` · ${fmtMin(m)}` : ''}</div></div>`;
+}
+/* ---------- Delay clock on the job card (no need to open the report) ---------- */
+function delayTimes(j) {
+  const ph = phoneStampsFor(j.key);
+  const d = j.delay || {};
+  return { start: d.start || ph.delayStart || '', end: d.end || ph.delayEnd || '' };
+}
+function nowHHMM() { const n = new Date(); return `${pad(n.getHours())}:${pad(n.getMinutes())}`; }
+/* Minutes since a stamp; a phone clock a minute behind the server shows 0, not 23 hr. */
+function sinceMin(t) { const m = diffMin(t, nowHHMM()); return m == null || m > 720 ? 0 : m; }
+function delayRow(j) {
+  if (OFFSET !== 0 || j.status === 'Completed' || j.status === 'Queued') {
+    const t = delayTimes(j);
+    if (!t.start) return '';
+    const m = t.end ? diffMin(t.start, t.end) : null;
+    return `<div class="siterow delayrow"><div class="st">${icon('clock')} Delay ${fmt12(t.start)}${t.end ? ` – ${fmt12(t.end)}${m != null ? ` · ${fmtMin(m)}` : ''}` : ''}</div></div>`;
+  }
+  const t = delayTimes(j);
+  const site = siteTimes(j);
+  if (!t.start) {
+    if (site.leave) return '';
+    return `<div class="siterow delayrow quiet"><div class="st">${site.arrive ? 'Waiting on the client or held up?' : 'Held up on the way or waiting to get in?'}</div>
+      <button class="sbtn warn" data-act="delaytap" data-key="${esc(j.key)}" data-field="delayStart">Start delay</button></div>`;
+  }
+  if (!t.end) {
+    return `<div class="siterow delayrow live"><div class="st"><span class="pulse" aria-hidden="true"></span><b>Delay running</b> since ${fmt12(t.start)} · <span data-since="${esc(t.start)}">${fmtMin(sinceMin(t.start))}</span></div>
+      <button class="sbtn warnfill" data-act="delaytap" data-key="${esc(j.key)}" data-field="delayEnd">End delay</button></div>`;
+  }
+  const m = diffMin(t.start, t.end);
+  return `<div class="siterow delayrow"><div class="st">${icon('clock')} Delay ${fmt12(t.start)} – ${fmt12(t.end)}${m != null ? ` · <b>${fmtMin(m)}</b>` : ''}<br><span class="muted" style="font-size:13px">Add the reason in the report.</span></div></div>`;
+}
+async function delayTap(key, field, btn) {
+  const j = findJobInData(key);
+  if (!j) return;
+  if (field === 'delayStart' && !(await ask('Start a delay now?', 'The clock starts now. Tap End delay when you can work again; you’ll add the reason in the report.', 'Start delay'))) return;
+  if (field === 'delayEnd' && !(await ask('End the delay now?', '', 'End delay'))) return;
+  await stampDelay(j, field, btn);
+  toast(field === 'delayStart' ? `Delay started ${fmt12(delayTimes(j).start)}` : `Delay ended · ${fmtMin(diffMin(delayTimes(j).start, delayTimes(j).end) || 0)}`);
+}
+async function stampDelay(j, field, btn) {
+  const t = nowHHMM();
+  setPhoneStamp(j.key, field, t);
+  sendTap(j.key, field, t);
+  j.delay = Object.assign({}, delayTimes(j), { [field === 'delayStart' ? 'start' : 'end']: t });
+  renderJobs(LAST_DATA, true);
+}
+/* Keeps "Delay running · 12 min" ticking while the screen is open. */
+setInterval(() => {
+  document.querySelectorAll('[data-since]').forEach((el) => { el.textContent = fmtMin(sinceMin(el.dataset.since)); });
+}, 30000);
+
+function findJobInData(key) {
+  if (!LAST_DATA) return null;
+  for (const v of LAST_DATA.vehicles) { const j = v.jobs.find((x) => x.key === key) || (v.stops || []).find((x) => x.key === key); if (j) return j; }
+  return null;
+}
+async function siteTap(key, field, btn) {
+  const j = findJobInData(key);
+  if (!j) return;
+  if (field === 'siteLeave' && !(await ask('Leaving the site now?', 'This records the time you left this job.', 'Yes, leaving'))) return;
+  if (field === 'siteLeave') { const dt = delayTimes(j); if (dt.start && !dt.end) await stampDelay(j, 'delayEnd'); }
+  const t = nowHHMM();
+  setPhoneStamp(key, field, t);
+  sendTap(key, field, t);
+  j.site = Object.assign({}, j.site || {}, { [field === 'siteArrive' ? 'arrive' : 'leave']: t });
+  renderJobs(LAST_DATA, true);
+  toast(field === 'siteArrive' ? `Arrived ${fmt12(t)}` : `Left site ${fmt12(t)}`);
+}
+
+async function siteUndo(key, btn) {
+  const j = findJobInData(key);
+  if (!j) return;
+  if (!(await ask('Not at the site yet?', `This takes back the Arrived tap at ${fmt12(siteTimes(j).arrive)}. Tap Arrived again when you pull up, so your time on site is right.`, 'Undo arrival'))) return;
+  btn.disabled = true;
+  try {
+    // An Arrived tap still waiting to send is simply dropped.
+    save(OUTBOX_KEY, outbox().filter((x) => !(x.fn === 'stampTime' && x.payload.key === key && x.payload.field === 'siteArrive' && !x.error)));
+    await waitFlush();
+    const r = await callT('undoSiteArrive', 15000, PIN, key);
+    if (!r || !r.ok) { toast((r && r.message) || 'Couldn’t undo it.', true); btn.disabled = false; return; }
+    const ph = read(PHONE_KEY, {});
+    if (ph[key]) { delete ph[key].siteArrive; save(PHONE_KEY, ph); }
+    j.site = Object.assign({}, j.site || {}, { arrive: '' });
+    renderJobs(LAST_DATA, true);
+    toast(r.message || 'Arrival undone.');
+  } catch (e) { btn.disabled = false; handleErr(e); }
+}
+
+/* ---------- Truck timeline ---------- */
+function timelineHtml(tl) {
+  if (!tl || !tl.stops) return '';
+  const fin = tl.stops[tl.stops.length - 1].arrive;
+  let hereSet = false;
+  const items = tl.stops.map((s) => {
+    let cls = '';
+    if (s.kind === 'start') cls = s.leave ? 'done' : '';
+    else if (s.kind === 'end') cls = s.arrive ? 'done' : '';
+    else if (s.arrive && s.leave) cls = 'done';
+    else if (s.arrive && !hereSet) { cls = 'here'; hereSet = true; }
+    let when = '';
+    if (s.kind === 'start') when = s.leave ? fmt12(s.leave) : 'Not logged yet';
+    else if (s.kind === 'end') when = s.arrive ? fmt12(s.arrive) : 'Not back yet';
+    else if (s.arrive) when = `${fmt12(s.arrive)} – ${s.leave ? fmt12(s.leave) : 'on site now'}${s.onSite != null ? ` · ${fmtMin(s.onSite)} on site` : ''}`;
+    else when = 'Not arrived yet';
+    const kind = s.kind === 'job' ? (/DEL/.test(s.delPu || '') ? 'Delivery' : /PU/.test(s.delPu || '') ? 'Pickup' : '') : '';
+    return `<li class="${cls}">
+      ${s.drive != null && s.kind !== 'start' ? `<div class="drv">${icon('truck')} ${fmtMin(s.drive)} drive</div>` : ''}
+      <div class="tn">${esc(s.name)}${kind ? ` <span class="muted" style="font-size:13px;font-weight:500">· ${kind}</span>` : ''}</div>
+      <div class="tt">${when}</div></li>`;
+  }).join('');
+  const T = tl.totals || {};
+  return `<div class="card">
+    <h3 style="display:flex;align-items:center;gap:8px;margin-top:0">${icon('clock')}Today’s route</h3>
+    <ol class="tl">${items}</ol>
+    <div class="tltot">
+      <div><b>${T.drive ? fmtMin(T.drive) : '–'}</b><span>Driving</span></div>
+      <div><b>${T.onSite ? fmtMin(T.onSite) : '–'}</b><span>On site</span></div>
+      <div><b>${T.done || 0} of ${T.stops || 0}</b><span>Stops timed</span></div>
+    </div>
+    ${fin ? '' : '<p class="muted" style="font-size:13px;margin:10px 0 0">Tap Arrived and Leaving site on each job card to fill this in.</p>'}
+  </div>`;
+}

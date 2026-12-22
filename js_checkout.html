@@ -1,0 +1,227 @@
+/* ---------- End-of-day checkout (unloading sign-off), and the manager lists for checkouts and damage review ---------- */
+let CO = null;          /* { dateKey, vehicle, label, pickups: [...] } while the checkout form is open */
+let CO_LIST = null;     /* manager list data */
+let DMG_LIST = null;
+let DMG_FILTER = 'open';
+const CO_OPT = {
+  unloaded: ['Yes, all off', 'Some left on (said why below)'],
+  pu: ['All here', 'Missing', 'Damaged'],
+  condition: ['Clean and good', 'Needs cleaning', 'Needs repair'],
+  paperwork: ['Yes', 'No paperwork today'],
+  ready: ['Yes', 'No (said why below)'],
+};
+function canApprove() { return !!MGR_PIN && can('checkout'); }
+
+/** The checkout row under a truck's time sheet on the jobs list. */
+function checkoutStrip(v, dateKey) {
+  const t = v.truck || {}, c = v.checkout;
+  const ended = !!(t.timeIn && t.mileageIn);
+  if (!c && !ended) return '';
+  let sub, btn = '';
+  if (!c) { sub = 'Unload, count pickups, then check the truck out'; btn = `<button class="sbtn fill" data-act="coopen" data-veh="${esc(v.vehicle)}" data-date="${esc(dateKey)}">Check out</button>`; }
+  else if (c.status === 'Approved') sub = `<span class="cook">${icon('check')} Approved by ${esc(c.reviewedBy)}</span>`;
+  else if (c.status === 'Sent back') { sub = `<span class="cobad">Sent back${c.managerNote ? ': ' + esc(c.managerNote) : ''}</span>`; btn = `<button class="sbtn fill" data-act="coopen" data-veh="${esc(v.vehicle)}" data-date="${esc(dateKey)}">Fix</button>`; }
+  else {
+    sub = `Waiting for a manager · by ${esc(c.by)}${c.afterHours ? ' · after hours' : ''}`;
+    btn = canApprove() ? `<button class="sbtn fill" data-act="coapprove" data-veh="${esc(v.vehicle)}" data-date="${esc(dateKey)}">Review</button>`
+      : `<button class="sbtn gray" data-act="coopen" data-veh="${esc(v.vehicle)}" data-date="${esc(dateKey)}">Edit</button>`;
+  }
+  return `<div class="trow corow"><div class="tbox">${icon('box')}</div><div class="ttext"><b>Checkout</b><span>${sub}</span></div>${btn}</div>`;
+}
+
+/** A truck's day in four steps: load checks, start, jobs, checkout. Done steps are solid, the current one half. */
+function dayStepper(v, d) {
+  const t = v.truck || {};
+  const lc = d.loadChecks ? lcCount(v) : null;
+  const done = v.jobs.filter((j) => j.status === 'Completed' || j.status === 'Times only').length;
+  const lcState = !lc || !lc.need ? 2 : lc.verified === lc.need ? 2 : lc.loaded ? 1 : 0;
+  const started = !!(t.timeOut || t.mileageOut != null && t.mileageOut !== '');
+  const co = v.checkout ? v.checkout.status : '';
+  const steps = [
+    lc && lc.need ? { l: 'Load checks', s: lcState, sub: lcState === 2 ? 'Ready' : `${lc.verified} of ${lc.need}` } : null,
+    { l: 'Start day', s: started ? 2 : 0, sub: started ? (t.timeOut || 'Started') : 'Not yet' },
+    { l: 'Jobs', s: done === v.jobs.length ? 2 : done || started ? 1 : 0, sub: `${done} of ${v.jobs.length}` },
+    { l: 'Checkout', s: co === 'Approved' ? 2 : co ? 1 : 0, sub: co === 'Approved' ? 'Approved' : co === 'Waiting for approval' ? 'Waiting' : co === 'Sent back' ? 'Sent back' : 'After unload' },
+  ].filter(Boolean);
+  return `<ol class="daystep" aria-label="${esc(v.vehicle)}: the day in steps">${steps.map((x) => `<li class="s${x.s}"><i></i><b>${esc(x.l)}</b><small>${esc(x.sub)}</small></li>`).join('')}</ol>`;
+}
+function coVehicle(dateKey, vehicle) {
+  const d = LAST_DATA;
+  return d && d.dateKey === dateKey ? d.vehicles.find((x) => x.vehicle === vehicle) : null;
+}
+function openCheckout(dateKey, vehicle) {
+  const v = coVehicle(dateKey, vehicle);
+  if (!v) { toast('Refresh the jobs list, then try again.', true); return; }
+  const c = v.checkout || {};
+  const old = {};
+  String(c.counted || '').split('\n').forEach((l) => { const m = l.match(/#(\S+): (.+)$/); if (m) old[m[1]] = m[2]; });
+  const notes = {};
+  String(c.issues || '').split('\n').forEach((l) => { const m = l.match(/#(\S+) \([^)]*\): (.+)$/); if (m) notes[m[1]] = m[2]; });
+  CO = { dateKey, vehicle, label: LAST_DATA.label, prev: c, pickups: v.jobs.filter((j) => /PU/.test(j.delPu || '')).map((j) => ({ key: j.key, job: j.jobName, contract: j.contract, result: old[j.contract] || '', note: notes[j.contract] || '' })) };
+  renderCheckout();
+}
+function renderCheckout() {
+  VIEW = 'checkout';
+  setChrome('checkout', 'Checkout');
+  const c = CO.prev || {}, tc = truckColor(CO.vehicle);
+  const pick = (k) => (c[k] ? [c[k]] : []);
+  let h = `<div class="ltitle"><h1>Check out ${esc(CO.vehicle)}</h1><div class="lsub">${esc(CO.label)} · After the truck is unloaded. A manager approves it${new Date().getHours() >= 18 ? '. It’s after hours, so a manager will approve it in the morning' : ''}.</div></div>`;
+  if (c.status === 'Sent back') h += `<div class="lcwarn">${icon('alert')}<div><b>Sent back by ${esc(c.reviewedBy)}</b><span>${esc(c.managerNote || '')}</span></div></div>`;
+  h += `<div class="errs" id="errs"></div>`;
+  h += `<div class="card sec"><h3>Unloading</h3><label class="lbl">Is the truck unloaded?</label>${chips('coUnloaded', CO_OPT.unloaded, false, pick('unloaded'))}</div>`;
+  h += `<div class="card sec" style="--vc:${tc}"><h3>Count each pickup</h3>`;
+  h += CO.pickups.length ? CO.pickups.map((p, i) => `<div class="copu"><div class="name">${esc(p.job)}</div><div class="muted">#${esc(p.contract)}</div>
+      ${chips('coPu' + i, CO_OPT.pu, false, p.result ? [p.result] : [])}
+      <div class="conote" id="coPuNote${i}"${p.result && p.result !== 'All here' ? '' : ' hidden'}><input type="text" id="coPuText${i}" placeholder="What’s missing or damaged, and how many?" value="${esc(p.note)}">
+      <div class="muted" style="font-size:13px;margin-top:4px">This goes to the sales lead for this contract.</div></div></div>`).join('')
+    : '<p class="muted" style="margin:4px 0 0">No pickups on this truck today.</p>';
+  h += `</div>`;
+  h += `<div class="card sec"><h3>Equipment</h3><label class="lbl">How is the equipment that came back?</label>${chips('coCondition', CO_OPT.condition, false, pick('condition'))}
+    <div id="coCondWrap"${c.condition && c.condition !== 'Clean and good' ? '' : ' hidden'}><input type="text" id="coCondNotes" placeholder="What needs cleaning or fixing?" value="${esc(c.conditionNotes || '')}"></div>
+    <label class="lbl">Paperwork turned in?</label>${chips('coPaper', CO_OPT.paperwork, false, pick('paperwork'))}
+    <label class="lbl">Truck ready for tomorrow? (swept, straps and blankets put away, fueled)</label>${chips('coReady', CO_OPT.ready, false, pick('ready'))}</div>`;
+  h += `<div class="card"><label class="lbl" style="margin-top:0">Anything the warehouse still needs to do?</label><textarea id="coNeeds" placeholder="e.g. 40 chairs need washing, tent bag torn">${esc(c.needs || '')}</textarea>
+    <label class="lbl">Notes (optional)</label><textarea id="coNotes" placeholder="Anything else the manager should know">${esc(c.notes || '')}</textarea></div>`;
+  h += `<div class="actionbar"><div></div><button class="big" id="coBtn" data-act="cosend">Send checkout</button></div><button class="linkbtn" data-act="jobs">← Back to jobs</button>`;
+  app.innerHTML = h;
+  window.scrollTo(0, 0);
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('.chips .chip');
+  if (!b || VIEW !== 'checkout') return;
+  const g = b.parentElement.dataset.group || '';
+  setTimeout(() => { /* after the chip has toggled */
+    const m = g.match(/^coPu(\d+)$/);
+    if (m) { const box = document.getElementById('coPuNote' + m[1]); if (box) box.hidden = !(one(g) && one(g) !== 'All here'); }
+    if (g === 'coCondition') { const w = document.getElementById('coCondWrap'); if (w) w.hidden = !(one(g) && one(g) !== 'Clean and good'); }
+  }, 0);
+});
+async function sendCheckout() {
+  const p = {
+    dateKey: CO.dateKey, vehicle: CO.vehicle, unloaded: one('coUnloaded'), condition: one('coCondition'), conditionNotes: ($('#coCondNotes') || {}).value || '',
+    paperwork: one('coPaper'), ready: one('coReady'), needs: $('#coNeeds').value.trim(), notes: $('#coNotes').value.trim(), by: SIGNED || ME || '',
+    pickups: CO.pickups.map((x, i) => ({ key: x.key, result: one('coPu' + i), note: (($('#coPuText' + i) || {}).value || '').trim() })),
+  };
+  const errs = [];
+  if (!p.unloaded) errs.push('Is the truck unloaded?');
+  p.pickups.forEach((x, i) => { if (!x.result) errs.push('Count the pickup for ' + CO.pickups[i].job); else if (x.result !== 'All here' && !x.note) errs.push(CO.pickups[i].job + ': say what’s ' + x.result.toLowerCase()); });
+  if (!p.condition) errs.push('How is the equipment?');
+  if (p.condition && p.condition !== 'Clean and good' && !p.conditionNotes.trim()) errs.push('Say what needs cleaning or fixing');
+  if (!p.paperwork) errs.push('Is the paperwork turned in?');
+  if (!p.ready) errs.push('Is the truck ready for tomorrow?');
+  if (/^Some/.test(p.unloaded) && !p.notes && !p.needs) errs.push('Say what’s still on the truck, and why');
+  showErrs(errs);
+  if (errs.length) return;
+  if (isOffline()) { showErrs(['No signal. Checkout needs signal so a manager sees it. Your answers are still here.']); return; }
+  const btn = $('#coBtn');
+  btn.disabled = true; btn.textContent = 'Sending…';
+  try {
+    const r = await callT('saveCheckout', 25000, PIN, p, typeof MGR_PIN === 'string' ? MGR_PIN : '');
+    if (!r || !r.ok) { btn.disabled = false; btn.textContent = 'Send checkout'; showErrs((r && r.errors) || [(r && r.message) || 'Couldn’t send.']); return; }
+    toast(r.message || 'Checked out');
+    RETURN_TO = CO.vehicle;
+    loadJobs();
+  } catch (e) {
+    btn.disabled = false; btn.textContent = 'Try again';
+    if (isNetErr(e)) showErrs(['No signal. Tap again when you have signal. Your answers are still here.']); else handleErr(e);
+  }
+}
+
+/* ---------- Manager: approve checkouts ---------- */
+function coSummary(c) {
+  const row = (k, v) => (v ? `<div class="corw"><span>${k}</span><span>${esc(v).replace(/\n/g, '<br>')}</span></div>` : '');
+  return row('Unloaded', c.unloaded) + row('Pickups', c.counted) + row('Pickup issues', c.issues) + row('Equipment', c.condition + (c.conditionNotes ? ': ' + c.conditionNotes : ''))
+    + row('Paperwork', c.paperwork) + row('Truck ready', c.ready) + row('Warehouse needs', c.needs) + row('Notes', c.notes);
+}
+async function reviewCheckoutFlow(dateKey, vehicle, c, bed) {
+  await ensureMgr();
+  const html = `<h3 style="margin:0 0 2px">${esc(vehicle)} checkout</h3><p class="muted" style="margin:0 0 10px">${esc(c.by)} · ${esc(c.at)}${c.afterHours ? ' · after hours' : ''}</p>
+    <div class="cosum">${coSummary(c)}</div>${(bed || []).length ? `<p style="margin:8px 0">${bed.map((u, i) => `<a href="${esc(u)}" target="_blank" rel="noopener">Truck bed photo ${i + 1}</a>`).join(' · ')}</p>` : ''}
+    <label class="lbl" for="coMgrNote">Note to the crew (needed to send it back)</label><input id="coMgrNote" autocomplete="off">
+    <div style="height:12px"></div><button class="big" data-r="ok">Approve</button><div style="height:8px"></div><button class="big tint" data-r="back">Send back</button>`;
+  const pick = await acctSheet(html);
+  if (!pick || (pick.r !== 'ok' && pick.r !== 'back')) return false;
+  const note = (pick.wrap.querySelector('#coMgrNote').value || '').trim();
+  try {
+    const r = await callT('reviewCheckout', 20000, MGR_PIN, dateKey, vehicle, pick.r === 'ok', note);
+    toast((r && r.message) || 'Saved', !(r && r.ok));
+    return !!(r && r.ok);
+  } catch (e) { if ((e && e.message || '').indexOf('MANAGER') !== -1) toast('Only managers and owners can approve checkouts.', true); else handleErr(e); return false; }
+}
+async function approveFromStrip(el) {
+  const v = coVehicle(el.dataset.date, el.dataset.veh);
+  if (!v || !v.checkout) return;
+  await ensureMgr();
+  if (await reviewCheckoutFlow(el.dataset.date, el.dataset.veh, v.checkout, [])) loadJobs();
+}
+async function loadCheckouts() {
+  VIEW = 'mgrcheckouts';
+  setChrome('mgrcheckouts', 'Checkouts');
+  loading('Loading checkouts…', 'scores');
+  try { CO_LIST = await callT('getCheckoutList', 25000, MGR_PIN); if (VIEW === 'mgrcheckouts') renderCheckouts(); }
+  catch (e) { if ((e && e.message || '').indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }
+}
+function renderCheckouts() {
+  const L = (CO_LIST && CO_LIST.items) || [];
+  const wait = L.filter((x) => x.status === 'Waiting for approval');
+  const row = (x, i) => `<button class="acrow" data-act="coitem" data-i="${i}"><span class="dot" style="background:${truckColor(x.vehicle)}"></span>
+    <div class="grow"><b>${esc(x.vehicle)}</b> <span class="muted">${esc(x.label)}</span><div class="sub">${esc(x.by)} · ${esc(x.at)}${x.afterHours ? ' · after hours' : ''}${x.issues ? ' · <span style="color:var(--warn)">pickup issues</span>' : ''}${x.status !== 'Waiting for approval' ? ' · ' + esc(x.status) + (x.reviewedBy ? ' by ' + esc(x.reviewedBy) : '') : ''}</div></div>${icon('chevR')}</button>`;
+  let h = `<div class="ltitle"><h1>Checkouts</h1><div class="lsub">End-of-day sign-off from each truck, last 2 weeks. Approve it, or send it back with a note.</div></div>`;
+  h += `<div class="group-h">Waiting for approval · ${wait.length}</div>` + (wait.length ? `<div class="card skcard">${wait.map((x) => row(x, L.indexOf(x))).join('')}</div>` : '<div class="card center"><p class="muted">Nothing waiting.</p></div>');
+  const done = L.filter((x) => x.status !== 'Waiting for approval');
+  if (done.length) h += `<div class="group-h">Done</div><div class="card skcard">${done.map((x) => row(x, L.indexOf(x))).join('')}</div>`;
+  app.innerHTML = h;
+}
+async function coItem(i) {
+  await ensureMgr();
+  const x = CO_LIST.items[Number(i)];
+  if (!x) return;
+  if (x.status !== 'Waiting for approval') { await acctSheet(`<h3 style="margin:0 0 2px">${esc(x.vehicle)} · ${esc(x.label)}</h3><p class="muted" style="margin:0 0 10px">${esc(x.status)}${x.reviewedBy ? ' by ' + esc(x.reviewedBy) + ' · ' + esc(x.reviewedAt) : ''}${x.managerNote ? ': ' + esc(x.managerNote) : ''}</p><div class="cosum">${coSummary(x)}</div>`); return; }
+  if (await reviewCheckoutFlow(x.dateKey, x.vehicle, x, x.bed)) loadCheckouts();
+}
+
+/* ---------- Manager: damage review ---------- */
+async function loadDamage() {
+  VIEW = 'mgrdamage';
+  setChrome('mgrdamage', 'Damage');
+  loading('Loading damage reports…', 'scores');
+  try { DMG_LIST = await callT('getDamageList', 25000, MGR_PIN); if (VIEW === 'mgrdamage') renderDamage(); }
+  catch (e) { if ((e && e.message || '').indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }
+}
+function renderDamage() {
+  const L = (DMG_LIST && DMG_LIST.items) || [];
+  const open = L.filter((x) => x.status === 'Waiting for sales lead');
+  const shown = DMG_FILTER === 'open' ? open : L.filter((x) => x.status !== 'Waiting for sales lead');
+  let h = `<div class="ltitle"><h1>Damage to review</h1><div class="lsub">Damaged or missing items from job reports and pickup counts. The sales lead decides within the review window; after that it’s marked Charge and the office goes ahead.</div></div>`;
+  h += `<div class="seg" style="margin-bottom:12px"><button class="${DMG_FILTER === 'open' ? 'on' : ''}" data-act="dmgfilter" data-f="open">To decide ${open.length}</button><button class="${DMG_FILTER === 'done' ? 'on' : ''}" data-act="dmgfilter" data-f="done">Decided ${L.length - open.length}</button></div>`;
+  h += shown.length ? `<div class="card skcard">${shown.map((x) => `<button class="acrow" data-act="dmgitem" data-id="${esc(x.id)}">
+    <div class="grow"><b>${esc(x.job)}</b> <span class="muted">#${esc(x.contract)}</span>
+    <div class="sub">${esc(x.type || 'Damage')}${x.items ? ' · ' + esc(x.items) : ''}</div>
+    <div class="sub">${x.lead ? 'Sales lead ' + esc(x.lead) : '<span style="color:var(--warn)">No sales lead found</span>'} · ${x.status === 'Waiting for sales lead' ? (x.hoursLeft != null ? `<span class="${x.hoursLeft <= 12 ? 'cobad' : ''}">${x.hoursLeft > 0 ? x.hoursLeft + ' hr left' : 'due now'}</span>` : '') : esc(x.status) + (x.decidedBy ? ' · ' + esc(x.decidedBy) : '')}</div></div>${icon('chevR')}</button>`).join('')}</div>`
+    : `<div class="card center"><p class="muted">${DMG_FILTER === 'open' ? 'Nothing to decide.' : 'Nothing decided in the last 45 days.'}</p></div>`;
+  app.innerHTML = h;
+}
+async function dmgItem(id) {
+  await ensureMgr();
+  const x = ((DMG_LIST && DMG_LIST.items) || []).find((d) => d.id === id);
+  if (!x) return;
+  const row = (k, v) => (v ? `<div class="corw"><span>${k}</span><span>${esc(v)}</span></div>` : '');
+  const open = x.status === 'Waiting for sales lead';
+  const html = `<h3 style="margin:0 0 2px">${esc(x.job)} #${esc(x.contract)}</h3><p class="muted" style="margin:0 0 10px">${esc(niceShort(x.dateKey))} · ${esc(x.vehicle)} · ${esc(x.source)}</p>
+    <div class="cosum">${row('What', x.type)}${row('Items', x.items)}${row('Qty', x.qty)}${row('Cause', x.cause)}${row('Reported by', x.by)}${row('Sales lead', x.lead || 'Not found')}${open ? row('Decide by', x.due) : row('Decision', x.status + (x.decidedBy ? ' · ' + x.decidedBy + ' ' + x.decidedAt : '') + (x.note ? ': ' + x.note : ''))}</div>
+    ${x.photos.length ? `<p style="margin:8px 0">${x.photos.map((u, i) => `<button class="linkbtn mvlink" data-act="vphoto" data-url="${esc(u)}" data-t="Damage photo ${i + 1} · #${esc(x.contract)}">Photo ${i + 1}</button>`).join(' · ')}</p>` : ''}
+    <button class="big small tint" data-r="media" style="margin:4px 0 10px">${icon('photo')}All photos and videos for #${esc(x.contract)}</button>
+    ${open ? `<label class="lbl" for="dmgNote">Note (optional)</label><input id="dmgNote" autocomplete="off">
+    <div style="height:12px"></div><button class="big" data-r="charge">Charge the client</button><div style="height:8px"></div>
+    <button class="big tint" data-r="nocharge">No charge (customer service)</button><div style="height:8px"></div>
+    <button class="big tint" data-r="ours">Our fault, no charge</button>` : ''}`;
+  const pick = await acctSheet(html);
+  if (pick && pick.r === 'media') { loadMedia(x.contract); return; }
+  if (!pick || !/^(charge|nocharge|ours)$/.test(pick.r)) return;
+  try {
+    const r = await callT('decideDamage', 20000, MGR_PIN, id, pick.r, (pick.wrap.querySelector('#dmgNote').value || '').trim());
+    toast((r && r.message) || 'Saved', !(r && r.ok));
+    loadDamage();
+  } catch (e) { handleErr(e); }
+}
+

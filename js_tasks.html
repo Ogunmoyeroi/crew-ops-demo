@@ -1,0 +1,988 @@
+/* ---------- Warehouse task board (tasks + prep jobs from the Warehouse Prep_Timeline sheet) ---------- */
+// The shop TV page (board.html on the home-screen site) reads the same board through these two actions.
+const WT_TV_FNS = ['getShopBoard', 'shopBoardVer'];
+let WT = null, WT_FORM = null, WT_TV = null;
+const WT_OPEN = new Set();
+async function loadTasks(quiet) {
+  VIEW = 'tasks';
+  setChrome('tasks', 'Shop');
+  const had = !!WT;
+  if (!WT) loading('Loading the shop…'); else if (!quiet && !WT_FORM) renderTasks();
+  try {
+    WT = await callT('getTasks', 25000, PIN, typeof MGR_PIN === 'string' ? MGR_PIN : '');
+    if (VIEW === 'tasks' && !WT_FORM) maybeBg(quiet || had, () => { if (!WT_FORM) keepScroll(true, renderTasks); });
+  } catch (e) {
+    if (isNetErr(e) && WT) { renderTasks(); toast('No signal. Showing the last copy.', true); return; }
+    handleErr(e);
+  }
+}
+function wtToday() { return (WT && WT.today) || new Date().toISOString().slice(0, 10); }
+function wtAddDays(k, n) { const d = new Date(k + 'T12:00:00'); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); }
+/* ---------- Shop tab: two views, Customer pickups and Stage & to-do ---------- */
+let SHOP_VIEW = 'pickups', SHOP_FILTER = 'all', STAGE_FILTER = 'all';
+/** Prep for a customer pick-up: "(CPU)" by the name in the Prep Timeline, or an open customer pick-up on the same contract. */
+function prepIsCpu(p) {
+  const o = ((WT && WT.orders) || []).find((x) => p.num && x.contract === p.num && x.type === 'Pick-up' && !x.done);
+  if (o && o.truck) return false;
+  return !!(p.cpu || o);
+}
+try { SHOP_VIEW = localStorage.getItem('twShopView') === 'stage' ? 'stage' : 'pickups'; } catch (e) {}
+function stampLine(parts) {
+  const p = parts.filter(Boolean);
+  return p.length ? `<div class="scstamps">${p.map((x) => `<span class="scstamp${x.cls ? ' ' + x.cls : ''}">${icon(x.ic || 'clock')}<span>${x.html}</span></span>`).join('')}</div>` : '';
+}
+function taskCard(t) {
+  const mine = t.takenBy && (t.takenBy === (SIGNED || ME));
+  const late = t.due && t.status !== 'Done' && t.due < wtToday();
+  let btns = '';
+  if (t.status === 'Open') btns = `<button class="sbtn fill" data-act="wtdo" data-a="take" data-id="${esc(t.id)}">I’ve got it</button><button class="sbtn gray" data-act="wtdo" data-a="done" data-id="${esc(t.id)}">Mark done</button>`;
+  else if (t.status === 'Doing') btns = `<button class="sbtn fill" data-act="wtdo" data-a="done" data-id="${esc(t.id)}">Mark done</button>${mine ? `<button class="sbtn gray" data-act="wtdo" data-a="untake" data-id="${esc(t.id)}">Not me</button>` : ''}`;
+  else btns = `<button class="sbtn gray" data-act="wtdo" data-a="reopen" data-id="${esc(t.id)}">Reopen</button>`;
+  if (WT && WT.canAdd) btns += `<button class="sbtn gray" data-act="wtedit" data-id="${esc(t.id)}">Edit</button><button class="sbtn gray" data-act="wtdo" data-a="remove" data-id="${esc(t.id)}" aria-label="Remove task">${icon('x')}</button>`;
+  const pill = t.status === 'Done' ? '<span class="scpill ok">Done</span>' : t.status === 'Doing' ? '<span class="scpill doing">In progress</span>' : t.urgent ? '<span class="scpill bad">Urgent</span>' : late ? '<span class="scpill bad">Late</span>' : '<span class="scpill">Open</span>';
+  const chipsH = [t.area ? `<span class="scchip">${esc(t.area)}</span>` : '', t.dueLabel ? `<span class="scchip${late ? ' bad' : ''}">${icon('calendar')}${late ? 'Was due ' : 'Due '}${esc(t.dueLabel)}</span>` : '', t.assigned && t.status === 'Open' ? `<span class="scchip">${icon('user')}For ${esc(t.assigned)}</span>` : ''].join('');
+  const stamps = stampLine([
+    t.created ? { html: `Posted <b>${esc(t.created)}</b>${t.by ? ' by ' + esc(t.by) : ''}` } : null,
+    t.takenAt && t.status !== 'Open' ? { ic: 'user', html: `Taken by <b>${esc(t.takenBy)}${mine ? ' (you)' : ''}</b> · ${esc(t.takenAt)}`, cls: t.status === 'Doing' ? 'doing' : '' } : null,
+    t.status === 'Done' ? { ic: 'check', html: `Done by <b>${esc(t.doneBy)}</b> · ${esc(t.doneAt)}`, cls: 'ok' } : null,
+  ]);
+  return `<article class="card shopcard task${t.urgent && t.status !== 'Done' ? ' urgent' : late ? ' late' : ''}${t.status === 'Done' ? ' done' : t.status === 'Doing' ? ' doing' : ''}">
+    <div class="schd"><span class="sckind">${icon('check')}Task</span>${pill}</div>
+    <div class="sctitle">${esc(t.task)}</div>
+    ${t.details ? `<p class="scdet">${esc(t.details)}</p>` : ''}
+    ${chipsH ? `<div class="scchips">${chipsH}</div>` : ''}
+    ${stamps}
+    <div class="wtbtns">${btns}</div></article>`;
+}
+function prepState(p) {
+  const today = wtToday();
+  if (p.check) return { cls: 'ok', label: 'Checked' };
+  const late = p.fin && p.fin < today && !p.prep, soon = p.fin && !p.prep && p.fin <= wtAddDays(today, 1);
+  return { cls: late ? 'late' : soon ? 'soon' : p.prep ? 'doing' : '', label: p.prep ? 'Prepping' : late ? 'Late to start' : 'Not started' };
+}
+function prepCard(p) {
+  const s = prepState(p);
+  const open = WT_OPEN.has(p.key);
+  const shown = open ? p.items : p.items.slice(0, 5);
+  const extra = p.items.length - shown.length + (open ? 0 : p.more);
+  const late = s.cls === 'late';
+  let btns = '';
+  if (WT && WT.canAdd && !p.check) btns += `<button class="sbtn ${p.prep ? 'gray' : 'fill'}" data-act="ppstart" data-r="${p.r}" data-k="${esc(p.key)}" data-on="${p.prep ? '' : '1'}">${p.prep ? 'Undo prep start' : 'Prep started'}</button>`;
+  if (WT && WT.canAdd && p.url) btns += `<a class="sbtn gray" href="${esc(p.url)}" target="_blank" rel="noopener">Open job</a>`;
+  const pill = p.check ? '<span class="scpill ok">Checked</span>' : p.prep ? '<span class="scpill doing">Prepping</span>' : late ? '<span class="scpill bad">Late to start</span>' : s.cls === 'soon' ? '<span class="scpill warn">Start soon</span>' : '<span class="scpill">Not started</span>';
+  const chipsH = [p.cat ? `<span class="scchip">${esc(p.cat)}</span>` : '', p.finLabel ? `<span class="scchip${late ? ' bad' : ''}">${icon('calendar')}Prep by ${esc(p.finLabel)}</span>` : '', p.delLabel ? (prepIsCpu(p) ? `<span class="scchip">${icon('user')}Customer picks up ${esc(p.delLabel)}</span>` : `<span class="scchip">${icon('truck')}Goes out ${esc(p.delLabel)}</span>`) : ''].join('');
+  const stamps = stampLine([
+    p.prep ? { ic: 'box', html: p.prepAt ? `Prep started <b>${esc(p.prepAt)}</b>` : 'Prep started', cls: 'doing' } : { ic: 'box', html: 'Prep not started yet' },
+    p.initial ? { ic: 'user', html: `Initialed <b>${esc(p.initial)}</b>${p.initAt ? ' · ' + esc(p.initAt) : ''}` } : null,
+    p.check ? { ic: 'check', html: `Manager checked${p.checkAt ? ' <b>' + esc(p.checkAt) + '</b>' : ''}`, cls: 'ok' } : null,
+  ]);
+  return `<article class="card shopcard prep ${s.cls}">
+    <div class="schd">${prepIsCpu(p) ? `<span class="cortype pu">${icon('user')}Customer pick-up</span>` : `<span class="cortype tk">${icon('truck')}Truck delivery</span>`}${pill}</div>
+    <div class="sctitle">${esc(p.title)}</div>
+    ${chipsH ? `<div class="scchips">${chipsH}</div>` : ''}
+    ${shown.length ? `<ul class="ppitems">${shown.map((x) => `<li${x.sub ? ' class="sub"' : ''}>${esc(x.t)}</li>`).join('')}</ul>` : ''}
+    ${extra > 0 || open ? `<button class="linkbtn ppmore" data-act="ppmore" data-k="${esc(p.key)}">${open ? 'Show less' : 'Show all ' + (p.items.length + p.more) + ' items'}</button>` : ''}
+    ${stamps}
+    ${btns ? `<div class="wtbtns">${btns}</div>` : ''}</article>`;
+}
+function taskForm() {
+  const f = WT_FORM, t = f.t || {};
+  const names = (WT.names || []).slice();
+  if (t.assigned && names.indexOf(t.assigned) === -1) names.unshift(t.assigned);
+  const opt = (v, label) => `<option value="${esc(v)}"${(t.assigned || '') === v ? ' selected' : ''}>${esc(label)}</option>`;
+  return `<div class="card wtform"><h3 class="wtfh">${f.id ? 'Edit task' : 'New task'}</h3>
+    <label class="lbl" for="wtTask" style="margin-top:0">Task</label><input type="text" id="wtTask" placeholder="e.g. Wash and stack 40 white chairs" maxlength="200" value="${esc(t.task || '')}">
+    <label class="lbl" for="wtDet">Details (optional)</label><textarea id="wtDet" rows="2" placeholder="Where, how many, anything to know">${esc(t.details || '')}</textarea>
+    <label class="lbl">Area</label>${chips('wtArea', WT.areas, false, [t.area || 'Warehouse'])}
+    <div class="wtrow2"><label class="lbl" for="wtWho">Assigned to<select id="wtWho">${opt('', 'Anyone')}${names.map((n) => opt(n, n)).join('')}</select></label>
+      <label class="lbl" for="wtDue">Due (optional)<input type="date" id="wtDue" value="${esc(t.due || '')}"></label>
+      <label class="wtchk"><input type="checkbox" id="wtUrg"${t.urgent ? ' checked' : ''}> Urgent</label></div>
+    ${f.id ? `<label class="lbl">Status</label>${chips('wtSt', ['Open', 'Doing', 'Done'], false, [t.status || 'Open'])}` : ''}
+    <div class="wtbtns" style="margin-top:14px"><button class="sbtn fill" data-act="wtsave">${f.id ? 'Save changes' : 'Post task'}</button><button class="sbtn gray" data-act="wtcancel">Cancel</button></div></div>`;
+}
+function tvCard() {
+  if (!WT_TV) return '';
+  if (WT_TV.busy) return `<div class="card wttv"><p class="muted">Getting the TV link…</p></div>`;
+  return `<div class="card wttv"><h3 class="wtfh">${icon('gauge')} Shop TV screen</h3>
+    <p class="wtdet">Open this link on the shop TV’s browser (or a laptop plugged into it) and leave it up. It shows prep jobs and tasks, read-only, and updates by itself within seconds of any change. No sign-in needed, so only put it on screens in the shop.</p>
+    <div class="wtlink">${esc(WT_TV.url)}</div>
+    <div class="wtbtns"><button class="sbtn fill" data-act="wttvcopy">Copy link</button><a class="sbtn gray" href="${esc(WT_TV.url)}" target="_blank" rel="noopener">Open it</a>
+      <button class="sbtn gray" data-act="wttvnew">Make a new link</button><button class="sbtn gray" data-act="wttv" aria-label="Close">${icon('x')}</button></div>
+    <p class="wtmeta">Making a new link turns off the old one (use it if the link got out).</p></div>`;
+}
+function renderTasks() {
+  const O = (WT && WT.orders) || [], L = (WT && WT.tasks) || [], P = (WT && WT.prep) || [];
+  const today = wtToday();
+  const ordersDue = O.filter((o) => !o.done && !o.truck && (o.today || o.late)).length;
+  const tasksOpen = L.filter((x) => x.status !== 'Done').length, prepOpen = P.filter((x) => !x.check).length;
+  setShopBadge(ordersDue + tasksOpen);
+  const tab = (v, ic, label, n, hot) => `<button role="tab" aria-selected="${SHOP_VIEW === v}" class="${SHOP_VIEW === v ? 'on' : ''}" data-act="shopview" data-v="${v}">${icon(ic)}<span class="sl">${label}</span>${n ? `<em class="shopn${hot ? ' hot' : ''}">${n}</em>` : ''}</button>`;
+  let h = `<div class="shophd"><div><h1>Shop</h1><div class="lsub">${WT && WT.at ? 'Updated ' + esc(WT.at) : ''}</div></div></div>
+    <div class="shopseg" role="tablist" aria-label="Shop views">${tab('pickups', 'user', `<span class="sl-l">Customer pickups</span><span class="sl-s">Pickups</span>`, O.filter((o) => !o.done && !o.truck).length, ordersDue)}${tab('stage', 'box', 'Stage & to-do', tasksOpen + prepOpen, P.some((x) => prepState(x).cls === 'late') || L.some((x) => x.status !== 'Done' && (x.urgent || (x.due && x.due < today))))}</div>`;
+  h += SHOP_VIEW === 'stage' ? shopStage() : shopPickups();
+  app.innerHTML = h;
+}
+function setShopBadge(n) {
+  const tab = $('#shopTab');
+  if (!tab) return;
+  let bd = tab.querySelector('.navbadge');
+  if (!bd) { bd = document.createElement('span'); bd.className = 'navbadge'; tab.appendChild(bd); }
+  bd.textContent = n ? String(n) : '';
+  bd.hidden = !n;
+}
+const shopSec = (title, list, fn, cls) => (list.length ? `<section class="shopsec${cls ? ' ' + cls : ''}"><h2 class="shoph2"><span>${title}</span><em>${list.length}</em></h2>${list.map(fn).join('')}</section>` : '');
+function shopStage() {
+  const L = (WT && WT.tasks) || [], P = (WT && WT.prep) || [];
+  const today = wtToday();
+  const lateTask = (x) => x.status !== 'Done' && (x.urgent || (x.due && x.due < today));
+  const prepLate = P.filter((x) => !x.check && prepState(x).cls === 'late');
+  const tasksHot = L.filter(lateTask);
+  const prepActive = P.filter((x) => !x.check && prepState(x).cls !== 'late');
+  const todo = L.filter((x) => x.status !== 'Done' && !lateTask(x)).sort((a, b) => (a.status === 'Doing' ? 0 : 1) - (b.status === 'Doing' ? 0 : 1));
+  const done = L.filter((x) => x.status === 'Done'), prepDone = P.filter((x) => x.check);
+  let h = '';
+  if (WT && WT.canAdd) {
+    h += `<div class="wttools">${WT_FORM ? '' : `<button class="sbtn fill" data-act="wtadd">${icon('plus')} Add a task</button>`}
+      <button class="sbtn gray" data-act="wttv">${icon('gauge')} Shop TV screen</button>
+      ${WT.sheetUrl ? `<a class="sbtn gray" href="${esc(WT.sheetUrl)}" target="_blank" rel="noopener">${icon('doc')} Open the sheet</a>` : ''}</div>`;
+    h += tvCard();
+    if (WT_FORM) h += taskForm();
+  }
+  const tile = (n, label, cls) => `<div class="shoptile ${cls}"><b>${n}</b><span>${label}</span></div>`;
+  h += `<div class="shoptiles">${tile(prepLate.length + tasksHot.length, 'Need attention', prepLate.length + tasksHot.length ? 'bad' : '')}${tile(P.filter((x) => !x.check && !x.prep).length, 'To prep', '')}${tile(P.filter((x) => !x.check && x.prep).length, 'Prepping', 'doing')}${tile(L.filter((x) => x.status !== 'Done').length, 'Tasks open', '')}</div>`;
+  if (!L.length && !P.length) h += `<div class="card center"><p class="muted">Nothing to stage and no tasks right now. Back early? Check Customer pickups.</p></div>`;
+  const sf = (p) => STAGE_FILTER === 'all' || (STAGE_FILTER === 'cpu') === prepIsCpu(p);
+  const open = P.filter((x) => !x.check);
+  const chip = (v, label, n) => `<button class="shopchip${STAGE_FILTER === v ? ' on' : ''}" data-act="stagefilter" data-v="${v}" aria-pressed="${STAGE_FILTER === v}">${label} <em>${n}</em></button>`;
+  if (P.length) h += `<div class="shopbar"><div class="shopchips">${chip('all', 'All prep', open.length)}${chip('truck', 'Truck deliveries', open.filter((x) => !prepIsCpu(x)).length)}${chip('cpu', 'Customer pick-ups', open.filter(prepIsCpu).length)}</div></div>`;
+  h += shopSec('Needs attention', prepLate.filter(sf).map((p) => ({ p })).concat(STAGE_FILTER === 'all' ? tasksHot.map((x) => ({ t: x })) : []), (x) => (x.p ? prepCard(x.p) : taskCard(x.t)), 'hot');
+  if (STAGE_FILTER !== 'cpu') h += shopSec('Prep for truck deliveries', prepActive.filter((x) => !prepIsCpu(x)), prepCard, 'truck');
+  if (STAGE_FILTER !== 'truck') h += shopSec('Prep for customer pick-ups', prepActive.filter(prepIsCpu), prepCard, 'cpu');
+  if (WT && WT.prepErr) h += `<div class="card"><p class="muted">The prep list couldn’t be read: ${esc(WT.prepErr)}</p></div>`;
+  if (STAGE_FILTER === 'all') h += shopSec('To-do · back early? take one', todo, taskCard);
+  const doneT = STAGE_FILTER === 'all' ? done : [], doneP = prepDone.filter(sf);
+  if (doneT.length || doneP.length) h += `<details class="shopdone"><summary>Done lately · ${doneT.length + doneP.length}</summary>${doneT.map(taskCard).join('')}${doneP.map(prepCard).join('')}</details>`;
+  return h;
+}
+function shopPickups() {
+  const every = (WT && WT.orders) || [];
+  const all = every.filter((o) => !o.truck), byTruck = every.filter((o) => o.truck);
+  const today = wtToday(), tmr = wtAddDays(today, 1);
+  const fl = (o) => SHOP_FILTER === 'all' || (SHOP_FILTER === 'pu' ? o.type === 'Pick-up' : o.type === 'Drop-off');
+  const L = all.filter(fl);
+  const open = L.filter((o) => !o.done), done = L.filter((o) => o.done);
+  const chip = (v, label, n) => `<button class="shopchip${SHOP_FILTER === v ? ' on' : ''}" data-act="shopfilter" data-v="${v}" aria-pressed="${SHOP_FILTER === v}">${label} <em>${n}</em></button>`;
+  let h = `<div class="shopbar"><div class="shopchips">${chip('all', 'All', all.filter((o) => !o.done).length)}${chip('pu', 'Pick-ups', all.filter((o) => !o.done && o.type === 'Pick-up').length)}${chip('do', 'Drop-offs', all.filter((o) => !o.done && o.type === 'Drop-off').length)}</div>
+    <button class="sbtn fill" data-act="corupload">${icon('plus')}Add orders</button></div>`;
+  if (WT && WT.ordersErr) h += `<div class="card"><p class="muted">Customer orders couldn’t be read: ${esc(WT.ordersErr)}</p></div>`;
+  if (!open.length) h += `<div class="card center"><p class="muted" style="margin:0">${all.length ? 'Nothing open here.' : 'No customer pick-ups or drop-offs coming up. Tap Add orders and upload the Goodshuffle export, pull sheet or receipt.'}</p></div>`;
+  const groups = {};
+  open.forEach((o) => { const k = o.late ? '0late' : o.dateKey || '9none'; (groups[k] = groups[k] || []).push(o); });
+  const tm = (o) => { const m = String(o.time || '').match(/(\d{1,2})(?::(\d{2}))?\s*([AP])M/i); return m ? ((+m[1] % 12) + (/p/i.test(m[3]) ? 12 : 0)) * 60 + (+m[2] || 0) : 9999; };
+  Object.keys(groups).sort().forEach((k) => {
+    const list = groups[k].sort((a, b) => (a.dateKey < b.dateKey ? -1 : a.dateKey > b.dateKey ? 1 : 0) || tm(a) - tm(b));
+    const label = k === '0late' ? 'Late · not finished' : k === '9none' ? 'No date' : k === today ? 'Today · ' + list[0].date : k === tmr ? 'Tomorrow · ' + list[0].date : list[0].date;
+    h += shopSec(esc(label), list, corCard, k === '0late' ? 'hot' : k === today ? 'today' : '');
+  });
+  const truckL = byTruck.filter(fl);
+  if (truckL.length) h += `<details class="shopdone"><summary>Going on an Tentwell truck · ${truckL.length}</summary>${truckL.map(corCard).join('')}</details>`;
+  if (done.length) h += `<details class="shopdone"><summary>Done lately · ${done.length}</summary>${done.map(corCard).join('')}</details>`;
+  return h;
+}
+function addTaskForm() { WT_FORM = WT_FORM && !WT_FORM.id ? null : { t: { area: 'Warehouse' } }; renderTasks(); wtFocus(); }
+function editTaskForm(id) { const t = WT.tasks.find((x) => x.id === id); if (!t) return; WT_FORM = { id, t: Object.assign({}, t) }; renderTasks(); wtFocus(); }
+function cancelTaskForm() { WT_FORM = null; renderTasks(); }
+function wtFocus() { if (!WT_FORM) return; setTimeout(() => { const f = $('.wtform'); if (f) f.scrollIntoView({ block: 'start', behavior: 'smooth' }); const i = $('#wtTask'); if (i) i.focus({ preventScroll: true }); }, 50); }
+async function saveNewTask() {
+  const t = { task: ($('#wtTask').value || '').trim(), details: ($('#wtDet').value || '').trim(), area: one('wtArea') || 'Warehouse', assigned: $('#wtWho').value || '',
+    due: $('#wtDue').value || '', urgent: $('#wtUrg').checked, by: SIGNED || ME || '' };
+  if (WT_FORM && WT_FORM.id) t.status = one('wtSt') || 'Open';
+  if (!t.task) { toast('Say what needs to be done.', true); return; }
+  const editing = WT_FORM && WT_FORM.id;
+  const btn = $('[data-act="wtsave"]'); if (btn) btn.disabled = true;
+  try {
+    const mp = typeof MGR_PIN === 'string' ? MGR_PIN : '';
+    const r = editing ? await callT('editTask', 20000, PIN, mp, editing, t) : await callT('addTask', 20000, PIN, mp, t);
+    if (!r.ok) { toast(r.message, true); if (btn) btn.disabled = false; return; }
+    WT.tasks = editing ? WT.tasks.map((x) => (x.id === editing ? r.task : x)) : [r.task].concat(WT.tasks);
+    WT_FORM = null; renderTasks(); toast(r.message);
+  } catch (e) { if (btn) btn.disabled = false; if ((e && e.message || '').indexOf('MANAGER') !== -1) toast('Only leads and managers can post tasks.', true); else handleErr(e); }
+}
+async function prepStart(el) {
+  const on = !!el.dataset.on, key = el.dataset.k, r = Number(el.dataset.r);
+  const p = WT.prep.find((x) => x.key === key && x.r === r);
+  if (p) { p.prep = on; renderTasks(); }
+  try {
+    const res = await callT('setPrepStart', 20000, PIN, typeof MGR_PIN === 'string' ? MGR_PIN : '', r, key, on);
+    if (!res.ok) { if (p) p.prep = !on; renderTasks(); toast(res.message, true); if (/moved/.test(res.message)) loadTasks(true); return; }
+    toast(res.message);
+  } catch (e) { if (p) { p.prep = !on; renderTasks(); } handleErr(e); }
+}
+async function tvLink(reset) {
+  if (!reset && WT_TV && !WT_TV.busy) { WT_TV = null; renderTasks(); return; }
+  if (reset && !(await ask('Make a new TV link?', 'The old link stops working. You’ll need to open the new one on the shop TV.', 'Make new link', true))) return;
+  WT_TV = { busy: true }; renderTasks();
+  try {
+    WT_TV = await callT('getShopBoardLink', 20000, PIN, typeof MGR_PIN === 'string' ? MGR_PIN : '', !!reset);
+    renderTasks();
+    if (reset) toast('New link made. The old one is off.');
+  } catch (e) { WT_TV = null; renderTasks(); handleErr(e); }
+}
+async function tvCopy() {
+  try { await navigator.clipboard.writeText(WT_TV.url); toast('Link copied'); }
+  catch (e) { const d = $('.wtlink'); if (d) { const s = window.getSelection(), rg = document.createRange(); rg.selectNodeContents(d); s.removeAllRanges(); s.addRange(rg); } toast('Press and hold the link to copy it.'); }
+}
+async function taskAction(id, a, btn) {
+  if (a === 'remove' && !(await ask('Remove this task?', 'It comes off the board and the sheet for everyone.', 'Remove', true))) return;
+  // Instant: the board changes now and saves in the background; if the save fails it goes back.
+  const who = SIGNED || ME || '';
+  const before = WT.tasks.slice();
+  const t0 = WT.tasks.find((t) => t.id === id);
+  const quick = !!t0 && (a === 'remove' ? !!(typeof MGR_PIN === 'string' && MGR_PIN || roleRank() >= 3) : !!who) && !(a === 'take' && t0.status === 'Doing' && t0.takenBy && t0.takenBy !== who);
+  if (quick) {
+    const now = 'just now';
+    if (a === 'remove') WT.tasks = WT.tasks.filter((t) => t.id !== id);
+    else {
+      const c = Object.assign({}, t0);
+      if (a === 'take') Object.assign(c, { status: 'Doing', takenBy: who, takenAt: now });
+      else if (a === 'untake') Object.assign(c, { status: 'Open', takenBy: '', takenAt: '' });
+      else if (a === 'done') Object.assign(c, { status: 'Done', doneBy: who, doneAt: now, takenBy: c.takenBy || who });
+      else if (a === 'reopen') Object.assign(c, { status: 'Open', doneBy: '', doneAt: '', takenBy: '', takenAt: '' });
+      WT.tasks = WT.tasks.map((t) => (t.id === id ? c : t));
+    }
+    renderTasks();
+    toast(a === 'done' ? 'Nice. Marked done.' : a === 'take' ? 'It’s yours.' : a === 'remove' ? 'Task removed' : 'Updated');
+  } else if (btn) btn.disabled = true;
+  const rt = () => { if (VIEW === 'tasks' && !WT_FORM) renderTasks(); };
+  const failed = (msg) => { if (quick) { WT.tasks = before; rt(); } else if (btn) btn.disabled = false; toast(msg, true); };
+  try {
+    const r = await callT('updateTask', 20000, PIN, typeof MGR_PIN === 'string' ? MGR_PIN : '', id, a, who, '');
+    if (!r.ok) { failed(r.message); return; }
+    if (r.removed) WT.tasks = WT.tasks.filter((t) => t.id !== id);
+    else WT.tasks = WT.tasks.map((t) => (t.id === id ? r.task : t));
+    rt();
+    if (!quick) toast(r.message);
+  } catch (e) { if (isNetErr(e)) failed('No signal, so that didn’t save. Try again when you have signal.'); else { if (quick) { WT.tasks = before; rt(); } else if (btn) btn.disabled = false; handleErr(e); } }
+}
+
+/* ---------- Customer pick-ups and drop-offs at the warehouse ---------- */
+let COR = null, COR_ADD = null, COR_SIGN = null;
+const COR_STEP_HELP = {
+  'Pick-up': { stage: 'Photos of the whole order staged, before it’s loaded.', load: 'Photos of the order in the customer’s vehicle or at the pickup spot.', sign: 'The customer signs on this phone, or take a photo of the signed receipt.' },
+  'Drop-off': { stage: 'Photos of everything as it came back, before it’s put away.', load: 'Count it against the receipt: all back, or what’s missing or damaged.', sign: 'The customer signs on this phone, or take a photo of the signed receipt.' },
+};
+function corStepsDots(o) {
+  return `<div class="cordots">${['stage', 'load', 'sign'].map((k) => `<span class="${o.steps[k].done ? 'on' : ''}" title="${esc(o.steps[k].label)}">${o.steps[k].done ? icon('check') : ''}${esc(o.steps[k].label)}</span>`).join('')}</div>`;
+}
+/** The order's prep job from the Prep Timeline, if there is one. */
+function corPrep(o) {
+  if (o.type !== 'Pick-up' || o.done) return null;
+  const p = ((WT && WT.prep) || []).find((x) => x.num && x.num === o.contract);
+  if (!p) return null;
+  return p.check ? { ic: 'box', html: 'Prep <b>checked</b>' + (p.checkAt ? ' · ' + esc(p.checkAt) : ''), cls: 'ok' }
+    : p.prep ? { ic: 'box', html: 'Prepping' + (p.prepAt ? ' since <b>' + esc(p.prepAt) + '</b>' : ''), cls: 'doing' }
+    : { ic: 'box', html: 'Prep not started' + (p.finLabel ? ' · prep by <b>' + esc(p.finLabel) + '</b>' : '') };
+}
+/** The latest thing that happened on an order, with who and exactly when. */
+function corLast(o) {
+  const st = ['sign', 'load', 'stage'].find((k) => o.steps[k].done);
+  if (st) return { ic: 'check', html: `${esc(o.steps[st].label)} by <b>${esc(o.steps[st].by)}</b> · ${esc(o.steps[st].at)}`, cls: st === 'sign' ? 'ok' : 'doing' };
+  return o.created ? { html: `Added <b>${esc(o.created)}</b>${o.createdBy ? ' by ' + esc(o.createdBy) : ''}` } : null;
+}
+function corCard(o) {
+  const next = ['stage', 'load', 'sign'].find((k) => !o.steps[k].done);
+  const due = (String(o.notes || '').match(/\$\s?([\d,]+\.\d{2})\s*$/) || String(o.notes || '').match(/due[^$]*\$\s?([\d,]+\.\d{2})/i) || [])[1];
+  const meta = [o.contract ? '#' + esc(o.contract) : '', o.itemCount ? o.itemCount + ' item lines' : '', due ? `<span class="scdue">$${esc(due)} due</span>` : ''].filter(Boolean).join(' · ');
+  return `<button class="card shopcard cor ${o.type === 'Pick-up' ? 'pu' : 'do'}${o.done || o.truck ? ' done' : ''}${o.late ? ' late' : ''}" data-act="coropen" data-id="${esc(o.id)}">
+    <div class="sctime"><b>${o.time ? esc(o.time) : 'Any time'}</b><small>${o.today ? 'Today' : esc(o.date)}</small></div>
+    <div class="scbody">
+      <div class="schd"><span class="cortype ${o.type === 'Pick-up' ? 'pu' : 'do'}">${o.type === 'Pick-up' ? 'Customer pick-up' : 'Customer drop-off'}</span>${o.truck ? `<span class="scpill">${icon('truck')}Tentwell truck</span>` : o.done ? '<span class="scpill ok">Done</span>' : o.late ? '<span class="scpill bad">Late</span>' : ''}</div>
+      <div class="sctitle">${esc(o.customer || 'Customer')}</div>
+      ${meta ? `<div class="scmeta">${meta}</div>` : ''}
+      <div class="scsteps">${['stage', 'load', 'sign'].map((k) => `<span class="${o.steps[k].done ? 'on' : k === next ? 'next' : ''}">${o.steps[k].done ? icon('check') : ''}${esc(o.steps[k].label)}</span>`).join('')}</div>
+      ${o.truck ? stampLine([{ ic: 'truck', html: `${o.type === 'Pick-up' ? 'Delivering' : 'Picking up'} on an Tentwell truck · taken off by <b>${esc(o.truck.by)}</b> · ${esc(o.truck.at)}` }])
+        : stampLine([corPrep(o), o.lastNote ? { ic: 'chat', html: `<b>${esc(o.lastNote.by)}</b>${o.lastNote.role ? ' (' + esc(o.lastNote.role) + ')' : ''} · ${esc(o.lastNote.at)}: “${esc(o.lastNote.text)}”${o.noteCount > 1 ? ` <em class="scmore">+${o.noteCount - 1} more</em>` : ''}`, cls: 'note' } : null, o.sched ? { ic: 'truck', html: `On the truck schedule: <b>${esc(o.sched)}</b>. ${o.type === 'Pick-up' ? 'Delivering it?' : 'Tentwell picking it up?'} Open to take it off.`, cls: 'warn' } : null, corLast(o), next && !o.done ? { ic: 'chevR', html: 'Next: <b>' + esc(o.steps[next].label) + '</b>', cls: 'next' } : null])}
+    </div>${icon('chevR', 'chev')}</button>`;
+}
+/* ---------- Reading a Goodshuffle PDF into customer orders (pull sheet or Receipt of Goods & Services) ---------- */
+// Goodshuffle lists two trips per order: the goods going out (Drop-Off) and coming back (Pickup). For a customer
+// order those are the customer picking up here and bringing it back, so each trip becomes one order.
+const COR_ACE_RE = /customer|will[\s-]?call|in[\s-]?store|warehouse|self[\s-]?(pick|haul|serve)|456 Depot Ave|123 Warehouse Way/i;
+const COR_TRUCK_RE = /delivery|standard pickup|specified (day|time)|set time|tent|install/i;
+function corYear(mo, dy, y) {
+  if (y) return Number(String(y).length === 2 ? '20' + y : y);
+  const now = new Date(), yr = now.getFullYear();
+  return Number(mo) < now.getMonth() + 1 - 6 ? yr + 1 : yr;
+}
+/** "Friday, 12/11 [12:00 PM]" / "Monday, 12/14/2026 [TBD]" → { date, time } */
+function corWhenOf(s) {
+  const m = String(s || '').match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\s*\[([^\]]*)\]/);
+  if (!m) return null;
+  const t = m[4].trim();
+  const tm = /tbd/i.test(t) ? '' : t.replace(/\s+for\s+.*$/i, '').replace(/\s*-\s*/, ' – ').replace(/:00(?=\s*[AP]M)/gi, '').trim();
+  return { date: corYear(m[1], m[2], m[3]) + '-' + String(m[1]).padStart(2, '0') + '-' + String(m[2]).padStart(2, '0'), time: tm };
+}
+function corLines(items) {
+  const rows = {};
+  items.forEach((i) => { const k = Math.round(i.y); const key = Object.keys(rows).find((r) => Math.abs(r - k) <= 1.5) || k; (rows[key] = rows[key] || []).push(i); });
+  return Object.keys(rows).map(Number).sort((a, b) => a - b).map((y) => ({ y, x: Math.min(...rows[y].map((i) => i.x)), h: Math.max(...rows[y].map((i) => i.h)), text: rows[y].sort((a, b) => a.x - b.x).map((i) => i.str.trim()).join(' ').replace(/\s+/g, ' ').trim() }));
+}
+function corTripKind(title, place) {
+  const t = title + ' ' + place;
+  if (COR_ACE_RE.test(t)) return 'customer';
+  if (COR_TRUCK_RE.test(title)) return 'truck';
+  return '';
+}
+/** pages from pdfText() → { kind, contract, customer, phone, event, trips: [{ type, title, date, time, place, look }], sheet } */
+function corParsePdf(pages) {
+  const all = pages.flatMap((p) => p.items.map((i) => i.str)).join('\n');
+  const first = pages[0] ? pages[0].items : [];
+  const phoneRe = /\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/;
+  const out = { kind: '', contract: '', customer: '', phone: '', event: '', trips: [], sheet: null };
+  if (/PULL SHEET/i.test(all)) {
+    out.kind = 'Pull sheet';
+    const s = psParse(pages);
+    out.sheet = s;
+    out.contract = s.contract;
+    out.event = s.title;
+    const cl = corLines(first.filter((i) => i.y > 95 && i.y < 115 && i.x < 300)).find((l) => /^Client:/i.test(l.text));
+    if (cl) { const ph = cl.text.match(phoneRe); out.phone = ph ? ph[0] : ''; out.customer = cl.text.replace(/^Client:\s*/i, '').replace(phoneRe, '').trim(); }
+    [[60, 300, 'Pick-up'], [360, 612, 'Drop-off']].forEach(([x0, x1, type]) => {
+      const L = corLines(first.filter((i) => i.x >= x0 && i.x < x1 && i.y > 112 && i.y < 185 && i.h < 14));
+      const wi = L.findIndex((l) => corWhenOf(l.text));
+      if (wi === -1) return;
+      const when = corWhenOf(L[wi].text);
+      const title = L.slice(0, wi).map((l) => l.text).join(' ').replace(/\s*(Drop-Off|Pickup)\s*$/i, '').trim();
+      const place = L.slice(wi + 1).map((l) => l.text).join(', ');
+      out.trips.push({ type, title, place, date: when.date, time: when.time, look: corTripKind(title, place) });
+    });
+  } else if (/RECEIPT OF/i.test(all) || /Invoice #\s*\d{6,}/.test(all)) {
+    out.kind = 'Receipt';
+    out.contract = (all.match(/Invoice #\s*(\d{6,})/) || all.match(/#\s*(\d{6,})/) || [])[1] || '';
+    const left = corLines(first.filter((i) => i.x < 300 && i.y > 130 && i.y < 260)).map((l) => l.text);
+    const ci = left.findIndex((t) => /^Contact$/i.test(t));
+    if (ci !== -1) { out.customer = left[ci + 1] || ''; out.phone = ((left.slice(ci + 1, ci + 5).find((t) => phoneRe.test(t)) || '').match(phoneRe) || [''])[0]; }
+    const right = corLines(first.filter((i) => i.x >= 300 && i.y > 130 && i.y < 260)).map((l) => l.text);
+    const ei = right.findIndex((t) => /^Event Information$/i.test(t));
+    if (ei !== -1) out.event = right[ei + 1] || '';
+    // Items: category bars (name far left, date far right), each item's quantity at the far right under its name.
+    const cats = [];
+    let cat = null, logi = null, stop = false;
+    pages.forEach((pg) => {
+      if (stop) return;
+      const W = pg.w || 612, H = pg.h || 792;
+      const its = pg.items.filter((i) => i.y > 20 && i.y < H - 12).sort((a, b) => a.y - b.y || a.x - b.x);
+      const end = its.find((i) => /^Receipt of Goods & Services Agreement$/i.test(i.str.trim()));
+      const limit = end ? end.y : H - 12;
+      if (end) stop = true;
+      const heads = its.filter((i) => i.y < limit && i.x < 40 && i.h < 10.5 && (its.some((d) => d.x > W * 0.8 && Math.abs(d.y - i.y) < 2 && /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(d.str.trim())) || /^Logistics$/i.test(i.str.trim())));
+      const qtys = its.filter((i) => i.y < limit && i.x > W * 0.88 && /^\d+$/.test(i.str.trim()) && i.h >= 8.5 && i.h < 10);
+      const names = corLines(its.filter((i) => i.y < limit && i.x >= 90 && i.x < W * 0.85 && i.h >= 9.5 && i.h < 10.5));
+      const bodies = corLines(its.filter((i) => i.y < limit && i.x >= 90 && i.x < W * 0.85 && i.h < 9.5));
+      const marks = qtys.map((q) => ({ t: 'q', y: q.y, q })).concat(heads.map((h) => ({ t: 'h', y: h.y, h }))).sort((a, b) => a.y - b.y);
+      let last = -1;
+      marks.forEach((m, k) => {
+        if (m.t === 'h') {
+          const nm = m.h.str.trim();
+          if (/^Logistics$/i.test(nm)) { logi = []; cat = null; } else { logi = null; cat = /^(Contract Terms|Fees?|Damage Waiver)$/i.test(nm) ? null : { name: nm, items: [] }; if (cat) cats.push(cat); }
+          last = m.y; return;
+        }
+        const nmL = names.filter((n) => n.y > last + 1 && n.y <= m.y + 1);
+        if (!nmL.length) return;
+        const top = nmL[nmL.length - 1];
+        last = m.y + 1;
+        if (logi) {
+          const next = marks[k + 1] ? marks[k + 1].y : limit;
+          const after = bodies.filter((b) => b.y > m.y && b.y < next);
+          const wi = after.findIndex((b) => corWhenOf(b.text));
+          logi.push({ title: top.text, when: wi === -1 ? null : corWhenOf(after[wi].text), place: wi === -1 ? '' : (after[wi + 1] || {}).text || '' });
+        } else if (cat) cat.items.push({ id: top.text.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 60), qty: +m.q.str.trim(), name: top.text.replace(/\s*\((Drop-Off|Pickup)\)\s*$/i, ''), sub: top.x > 110 });
+      });
+      if (logi && logi.length) out.trips = logi.filter((l) => l.when).map((l) => {
+        const back = /\(Pickup\)|pick\s?up|return/i.test(l.title) && !/\(Drop-Off\)/i.test(l.title);
+        const title = l.title.replace(/\s*\((Drop-Off|Pickup)\)\s*$/i, '');
+        return { type: back ? 'Drop-off' : 'Pick-up', title, place: l.place, date: l.when.date, time: l.when.time, look: corTripKind(title, l.place) };
+      });
+    });
+    const cs = cats.filter((c) => c.items.length);
+    if (cs.length) out.sheet = { contract: out.contract, title: out.event, delivery: '', cats: cs };
+  }
+  out.customer = out.customer.slice(0, 120);
+  return out;
+}
+/* ---------- Goodshuffle "Project List Export" (the .xlsx, or the same export saved as a PDF): many orders at once ---------- */
+// Every row is one project; its Logistics Start is the customer picking up, its Logistics End is them bringing it back.
+// Columns are found by their names, so the export can have any columns in any order.
+const COR_SKIP_ITEM = /contracts? must be signed|damage waiver|delivery fee|fuel surcharge|^fees?$|service fee|travel fee/i;
+const XLSX_VER = '0.18.5';
+let XLSX_LIB = null;
+async function xlsxLoad() {
+  if (XLSX_LIB) return XLSX_LIB;
+  // Plain quotes on purpose: Google's page server strips anything after // inside `template strings`.
+  await loadScriptFrom(['https:' + '//cdnjs.cloudflare.com/ajax/libs/xlsx/' + XLSX_VER + '/xlsx.full.min.js', 'https:' + '//cdn.jsdelivr.net/npm/xlsx@' + XLSX_VER + '/dist/xlsx.full.min.js'], 10000, () => !!window.XLSX);
+  XLSX_LIB = window.XLSX;
+  return XLSX_LIB;
+}
+function corDateKey(v) {
+  if (v instanceof Date && !isNaN(v)) return v.getFullYear() + '-' + String(v.getMonth() + 1).padStart(2, '0') + '-' + String(v.getDate()).padStart(2, '0');
+  const m = String(v || '').match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})/) || String(v || '').match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (!m) return '';
+  return m[1].length === 4 ? m[1] + '-' + m[2].padStart(2, '0') + '-' + m[3].padStart(2, '0') : corYear(m[1], m[2], m[3]) + '-' + m[1].padStart(2, '0') + '-' + m[2].padStart(2, '0');
+}
+function corTimeText(v) {
+  if (v instanceof Date && !isNaN(v)) { let h = v.getHours(); const mi = v.getMinutes(); const ap = h < 12 ? 'AM' : 'PM'; h = h % 12 || 12; return h + (mi ? ':' + String(mi).padStart(2, '0') : '') + ' ' + ap; }
+  const s = String(v || '').trim();
+  if (!s || /tbd/i.test(s)) return '';
+  return s.replace(/\s*(EST|EDT|CST|CDT|ET)\b/i, '').replace(/:00(?=\s*[AP]M)/i, '').trim();
+}
+/** "60 x Madison Plate\n    8 x Grey table" → [{ qty, name, sub }] (indented lines are the item picked for the line above) */
+function corItemsText(s) {
+  return String(s || '').split(/\n/).map((l) => { const m = l.match(/^(\s*)(\d+)\s*x\s+(.+?)\s*$/i); return m ? { qty: +m[2], name: m[3].replace(/\s*!!\s*$/, ''), sub: m[1].length > 0 } : null; })
+    .filter((x) => x && !COR_SKIP_ITEM.test(x.name));
+}
+/** Header names → which field. */
+function corCol(h) {
+  const s = String(h || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  if (/^project id|^project #|^project no/.test(s)) return 'contract';
+  if (/^project name/.test(s)) return 'project';
+  if (/^client name|^client$|^customer/.test(s)) return 'customer';
+  if (/phone/.test(s)) return 'phone';
+  if (/^status$/.test(s)) return 'status';
+  if (/logistics start date/.test(s)) return 'start';
+  if (/logistics start time/.test(s)) return 'startTime';
+  if (/logistics end date/.test(s)) return 'end';
+  if (/logistics end time/.test(s)) return 'endTime';
+  if (/^line items \(top-level only\)/.test(s)) return 'itemsTop';
+  if (/^line items$/.test(s)) return 'items';
+  if (/remaining balance|amount due/.test(s)) return 'due';
+  return '';
+}
+/** Rows of { field: value } → review entries (one per project). */
+function corFromRows(rows, kindName) {
+  return rows.filter((r) => /\d{6,}/.test(String(r.contract || '')) && (r.start || r.end)).map((r) => {
+    const full = corItemsText(r.items), top = corItemsText(r.itemsTop);
+    const list = full.length ? full : top;
+    const due = parseFloat(String(r.due || '').replace(/[^\d.]/g, '')) || 0;
+    const trips = [];
+    if (r.start) trips.push({ type: 'Pick-up', title: '', place: '', date: corDateKey(r.start), time: 'startTime' in r ? corTimeText(r.startTime) : null, look: '' });
+    if (r.end) trips.push({ type: 'Drop-off', title: '', place: '', date: corDateKey(r.end), time: 'endTime' in r ? corTimeText(r.endTime) : null, look: '' });
+    return { kind: kindName, list: true, contract: String(r.contract).replace(/\D/g, ''), customer: String(r.customer || '').trim(), phone: String(r.phone || '').trim(),
+      event: String(r.project || '').trim(), status: String(r.status || ''), due, itemsWeak: !full.length,
+      sheet: list.length ? { title: String(r.project || ''), delivery: '', cats: [{ name: 'Items', items: list.map((x, i) => Object.assign({ id: 'i' + i }, x)) }] } : null,
+      items: list.length, trips: trips.filter((t) => t.date) };
+  }).filter((f) => f.trips.length);
+}
+async function corReadXlsx(file) { return withTimeout(corReadXlsxNow(file), 60000, 'slow'); }
+async function corReadXlsxNow(file) {
+  const X = await xlsxLoad();
+  const wb = X.read(new Uint8Array(await file.arrayBuffer()), { type: 'array', cellDates: true });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const grid = X.utils.sheet_to_json(ws, { header: 1, raw: true, defval: '' });
+  const hi = grid.findIndex((r) => r.some((c) => corCol(c) === 'contract'));
+  if (hi === -1) return null;
+  const cols = grid[hi].map(corCol);
+  const rows = grid.slice(hi + 1).map((r) => { const o = {}; cols.forEach((k, i) => { if (k) o[k] = r[i]; }); return o; });
+  return corFromRows(rows, 'Goodshuffle export');
+}
+/** The export saved as a PDF: columns by the header's position, each project's item lines grouped around its row. */
+function corParseExportPdf(pages) {
+  const rows = [];
+  pages.forEach((pg) => {
+    const its = pg.items.slice().sort((a, b) => a.y - b.y || a.x - b.x);
+    const headY = (its.find((i) => /^Project ID$/i.test(i.str.trim())) || {}).y;
+    if (headY == null) return;
+    const heads = its.filter((i) => Math.abs(i.y - headY) < 2).map((i) => ({ x: i.x, k: corCol(i.str) })).sort((a, b) => a.x - b.x);
+    const colOf = (x) => { let k = ''; heads.forEach((h) => { if (x >= h.x - 3) k = h.k; }); return k; };
+    const body = its.filter((i) => i.y > headY + 3);
+    const anchors = body.filter((i) => colOf(i.x) === 'contract' && /^\d{6,}$/.test(i.str.trim()));
+    const lines = corLines(body.filter((i) => /^items/.test(colOf(i.x))));
+    // Item lines sit in a block around their project's row: split blocks at the bigger gaps, give each to the nearest row.
+    const blocks = [];
+    lines.forEach((l) => { const b = blocks[blocks.length - 1]; if (b && l.y - b[b.length - 1].y < 12) b.push(l); else blocks.push([l]); });
+    const byRow = anchors.map(() => []);
+    blocks.forEach((b) => { const mid = (b[0].y + b[b.length - 1].y) / 2; let best = -1, d = 1e9; anchors.forEach((a, i) => { const dd = Math.abs(a.y - mid); if (dd < d) { d = dd; best = i; } }); if (best !== -1) byRow[best].push(...b.map((l) => l.text)); });
+    anchors.forEach((a, i) => {
+      const o = { contract: a.str.trim() };
+      body.filter((x) => Math.abs(x.y - a.y) < 3 && x !== a).forEach((x) => { const k = colOf(x.x); if (k && !/^items/.test(k)) o[k] = ((o[k] || '') + ' ' + x.str).trim(); });
+      const ik = heads.some((h) => h.k === 'items') ? 'items' : 'itemsTop';
+      o[ik] = byRow[i].join('\n');
+      rows.push(o);
+    });
+  });
+  return corFromRows(rows, 'Goodshuffle export (PDF)');
+}
+/* Add orders by uploading the Goodshuffle PDFs: each one is read on the phone, its trips become orders to confirm. */
+let COR_UP = null;
+function corUploadOpen() { COR_UP = { files: [] }; renderCorUp(); }
+function renderCorUp() {
+  VIEW = 'corup';
+  setChrome('corup', 'Customer orders');
+  const U = COR_UP;
+  const n = U.files.reduce((a, f) => a + f.trips.filter((t) => t.on).length, 0);
+  const stateTag = (t) => (t.state === 'same' ? '<span class="corst">On the board</span>' : t.state === 'change' ? '<span class="corst ch">Changed · updates it</span>' : t.state === 'past' ? '<span class="corst">Past</span>' : t.state === 'truck' ? '<span class="corst">Going on an Tentwell truck</span>' : '');
+  const rowCard = (f, fi) => `<section class="card corfile corlist">
+      <div class="corfhd"><span class="grow"><b>${esc(f.customer || f.contract)}</b><small class="muted">#${esc(f.contract)}${f.items ? ' · ' + f.items + ' item lines' : ''}${f.due > 0 ? ' · <span class="cordue">$' + f.due.toFixed(2) + ' due</span>' : ''}</small></span><button class="linkbtn" data-act="corupdrop" data-f="${fi}">Remove</button></div>
+      ${f.trips.map((t, ti) => `<div class="cortrip slim${t.on ? ' on' : ''}">
+        <button type="button" class="corchk" data-act="coruptoggle" data-f="${fi}" data-t="${ti}" aria-pressed="${t.on}" aria-label="Add this ${t.type === 'Pick-up' ? 'pick-up' : 'drop-off'}">${t.on ? icon('check') : ''}</button>
+        <div class="grow"><div class="corslimhd"><span class="cortype ${t.type === 'Pick-up' ? 'pu' : 'do'}">${t.type === 'Pick-up' ? 'Pick-up' : 'Drop-off'}</span>${stateTag(t)}</div>
+          <div class="corrow"><input type="date" data-cf="${fi}" data-t="${ti}" data-k="date" value="${esc(t.date)}" aria-label="Date"><input type="text" data-cf="${fi}" data-t="${ti}" data-k="time" value="${esc(t.time || '')}" placeholder="Time" aria-label="Time"></div></div></div>`).join('')}
+      <input type="text" class="cornotein" maxlength="1000" data-cf="${fi}" data-k="note" value="${esc(f.note || '')}" placeholder="Note for the team (optional)" aria-label="Note for the team">
+    </section>`;
+  const fileCard = (f, fi) => {
+    if (f.list) return rowCard(f, fi);
+    if (f.err) return `<section class="card corfile"><b>${esc(f.name)}</b><p class="muted" style="margin:4px 0 0">${esc(f.err)}</p><button class="linkbtn" data-act="corupdrop" data-f="${fi}">Remove</button></section>`;
+    const allTruck = f.trips.length && f.trips.every((t) => t.look === 'truck');
+    return `<section class="card corfile">
+      <div class="corfhd"><span class="grow"><b>${esc(f.customer || f.event || f.name)}</b><small class="muted">${esc(f.kind)}${f.contract ? ' · #' + esc(f.contract) : ''}${f.items ? ' · ' + f.items + ' item lines' : ''}</small></span><button class="linkbtn" data-act="corupdrop" data-f="${fi}">Remove</button></div>
+      ${f.event && f.event !== f.customer ? `<p class="muted corfev">${esc(f.event)}</p>` : ''}
+      <div class="corrow"><div><label class="lbl">Customer</label><input type="text" maxlength="120" data-cf="${fi}" data-k="customer" value="${esc(f.customer)}"></div>
+        <div><label class="lbl">Phone</label><input type="tel" data-cf="${fi}" data-k="phone" value="${esc(f.phone)}"></div></div>
+      ${allTruck ? `<p class="corwarn">${icon('alert')}Goodshuffle lists ${f.trips.length > 1 ? 'these as Tentwell truck trips' : 'this as an Tentwell truck trip'}. Check the ones where the customer comes to the warehouse.</p>` : ''}
+      ${f.trips.map((t, ti) => `<div class="cortrip${t.on ? ' on' : ''}">
+        <button type="button" class="corchk" data-act="coruptoggle" data-f="${fi}" data-t="${ti}" aria-pressed="${t.on}" aria-label="Add this ${t.type === 'Pick-up' ? 'pick-up' : 'drop-off'}">${t.on ? icon('check') : ''}</button>
+        <div class="grow"><span class="cortype ${t.type === 'Pick-up' ? 'pu' : 'do'}">${t.type === 'Pick-up' ? 'Customer pick-up' : 'Customer drop-off'}</span>
+          <small>${esc(t.title || (t.type === 'Pick-up' ? 'Order going out' : 'Order coming back'))}${t.place ? ' · ' + esc(t.place) : ''}</small>
+          <div class="corrow"><input type="date" data-cf="${fi}" data-t="${ti}" data-k="date" value="${esc(t.date)}" aria-label="Date"><input type="text" data-cf="${fi}" data-t="${ti}" data-k="time" value="${esc(t.time)}" placeholder="Time" aria-label="Time"></div></div></div>`).join('')}
+      <input type="text" class="cornotein" maxlength="1000" data-cf="${fi}" data-k="note" value="${esc(f.note || '')}" placeholder="Note for the team (optional)" aria-label="Note for the team">
+    </section>`;
+  };
+  app.innerHTML = `<div class="ltitle"><h1>Add customer orders</h1><div class="lsub">Upload the Goodshuffle project list export (Excel), or pull sheets and receipts. The app reads the customers, the dates and the items.</div></div>
+    <label class="sbtn fill corpdf corupbtn">${icon('doc')}${U.files.length ? 'Add more files' : 'Upload files'}<input type="file" accept="application/pdf,.pdf,.xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" multiple class="corup-in" hidden></label>
+    ${U.busy ? `<p class="muted center">${esc(U.busy)}</p>` : ''}
+    ${U.files.length > 3 ? `<div class="corbulk"><button class="linkbtn" data-act="corupall" data-on="1">Check all new</button><button class="linkbtn" data-act="corupall" data-on="0">Uncheck all</button></div>` : ''}
+    ${U.files.map(fileCard).join('')}
+    ${U.files.length ? `<button class="big" data-act="corupsave"${n ? '' : ' disabled'} style="margin-top:6px">${n ? 'Add ' + n + ' order' + (n === 1 ? '' : 's') : 'Check at least one'}</button>` : ''}
+    <button class="linkbtn" data-act="coradd">Type one in instead</button>
+    <button class="linkbtn" data-act="jobs">← Back to the shop</button>`;
+}
+function corUpKeep() {
+  if (!COR_UP) return;
+  document.querySelectorAll('[data-cf]').forEach((el) => {
+    const f = COR_UP.files[+el.dataset.cf];
+    if (!f) return;
+    if (el.dataset.t != null) { const tr = f.trips[+el.dataset.t]; if (!(el.dataset.k === 'time' && tr.time == null && el.value === '')) tr[el.dataset.k] = el.value; } else f[el.dataset.k] = el.value;
+  });
+}
+/** Where an upload's trip stands against the board: new, already there (same date and time), or a change. */
+function corTripState(contract, t) {
+  const o = ((WT && WT.orders) || []).find((x) => x.contract === contract && x.type === t.type && !x.done);
+  if (o && o.truck) return 'truck';
+  if (!o) return t.date && t.date < wtToday() ? 'past' : 'new';
+  return o.dateKey === t.date && (t.time == null || (o.time || '') === (t.time || '')) ? 'same' : 'change';
+}
+function corUpAddList(list) {
+  list.forEach((f) => {
+    f.trips.forEach((t) => { t.state = corTripState(f.contract, t); t.on = t.state === 'new' || t.state === 'change'; });
+    // The same project from another export (e.g. one with return dates, one with times): merge what's missing.
+    const twin = COR_UP.files.find((x) => x.contract === f.contract && !x.err);
+    if (!twin) { COR_UP.files.push(f); return; }
+    f.trips.forEach((t) => {
+      const have = twin.trips.find((x) => x.type === t.type);
+      if (!have) twin.trips.push(t);
+      else if (have.time == null && t.time != null) have.time = t.time;
+    });
+    twin.trips.sort((a, b) => (a.type === 'Pick-up' ? 0 : 1) - (b.type === 'Pick-up' ? 0 : 1));
+    if (!twin.phone && f.phone) twin.phone = f.phone;
+    if (!twin.sheet || (twin.itemsWeak && f.sheet && !f.itemsWeak)) { twin.sheet = f.sheet; twin.items = f.items; twin.itemsWeak = f.itemsWeak; }
+  });
+}
+async function corUpFiles(input) {
+  const list = [...(input.files || [])].slice(0, 12);
+  input.value = '';
+  if (!list.length) return;
+  corUpKeep();
+  for (let i = 0; i < list.length; i++) {
+    const file = list[i];
+    COR_UP.busy = 'Reading ' + (list.length > 1 ? (i + 1) + ' of ' + list.length + ': ' : '') + file.name + '…'; renderCorUp();
+    const f = { name: file.name, file };
+    try {
+      if (/\.(xlsx|xls|csv)$/i.test(file.name) || /sheet|excel|csv/i.test(file.type)) {
+        const list = await corReadXlsx(file);
+        if (!list || !list.length) { f.err = 'No projects with logistics dates found. Export the Goodshuffle project list with Project ID, Client Name and Logistics Start/End Date.'; COR_UP.files.push(f); continue; }
+        corUpAddList(list);
+        continue;
+      }
+      const pages = await pdfText(file);
+      if (pages.some((pg) => pg.items.some((i) => /Project List Export/i.test(i.str)))) {
+        const list = corParseExportPdf(pages);
+        if (!list.length) f.err = 'No projects found in this export.'; else { corUpAddList(list); continue; }
+        COR_UP.files.push(f); continue;
+      }
+      const r = corParsePdf(pages);
+      if (!r.kind) f.err = 'This isn’t a Goodshuffle pull sheet or receipt.';
+      else {
+        Object.assign(f, { kind: r.kind, contract: r.contract, customer: r.customer || (r.event || '').replace(/\s+-\s+.*$/, ''), phone: r.phone, event: r.event, sheet: r.sheet, items: r.sheet ? psCount(r.sheet) : 0 });
+        f.trips = (r.trips.length ? r.trips : [{ type: 'Pick-up', title: '', place: '', date: '', time: '', look: '' }]).map((t) => Object.assign({}, t, { on: t.look !== 'truck' }));
+        // The same contract uploaded twice (pull sheet and receipt): keep one, with the best of both.
+        const twin = r.contract && COR_UP.files.find((x) => x.contract === r.contract && !x.err);
+        if (twin) {
+          if (!twin.sheet || (r.kind === 'Pull sheet' && f.sheet)) { twin.sheet = f.sheet; twin.items = f.items; twin.file = file; twin.kind = r.kind; }
+          twin.phone = twin.phone || f.phone;
+          continue;
+        }
+      }
+    } catch (e) { f.err = readErrText(e, /\.(xlsx|xls|csv)$/i.test(file.name) ? 'Excel' : 'PDF'); }
+    COR_UP.files.push(f);
+  }
+  COR_UP.busy = '';
+  renderCorUp();
+}
+async function corUpSave(btn) {
+  corUpKeep();
+  const jobs = [];
+  COR_UP.files.forEach((f) => !f.err && f.trips.forEach((t) => t.on && jobs.push({ f, t })));
+  const bad = jobs.find((j) => !j.t.date);
+  if (bad) { toast('Pick the date for ' + (bad.f.customer || 'each order') + '.', true); return; }
+  if (jobs.some((j) => !j.f.customer.trim() && !j.f.contract)) { toast('Add the customer’s name.', true); return; }
+  btn.disabled = true;
+  let done = 0, last = null;
+  try {
+    const bulk = jobs.filter((j) => j.f.list);
+    if (bulk.length) {
+      btn.textContent = 'Saving ' + bulk.length + ' order' + (bulk.length === 1 ? '' : 's') + '…';
+      const r = await callT('addCustomerOrders', 180000, PIN, bulk.map(({ f, t }) => ({ type: t.type, customer: f.customer, contract: f.contract, phone: f.phone, date: t.date, time: t.time,
+        notes: f.due > 0 ? 'Balance due at pick-up: $' + f.due.toFixed(2) : '', items: f.sheet, itemsWeak: f.itemsWeak, teamNote: f.note || '', by: SIGNED || ME || '' })));
+      if (!r.ok) throw new Error(r.message);
+      bulk.forEach(({ t }) => { t.on = false; });
+      done += (r.added || 0) + (r.updated || 0); last = r;
+      if (r.errors && r.errors.length) toast(r.message, true);
+    }
+    for (const { f, t } of jobs.filter((j) => !j.f.list)) {
+      btn.textContent = 'Saving ' + (done + 1) + ' of ' + jobs.length + '…';
+      const r = await callT('addCustomerOrder', 120000, PIN, { type: t.type, customer: f.customer, contract: f.contract, phone: f.phone, date: t.date, time: t.time,
+        notes: [t.title, t.place].filter(Boolean).join(' · '), items: f.sheet, teamNote: f.note || '', fileId: f.fileId || '', pdf: f.fileId || !f.file ? '' : await psFileB64(f.file), by: SIGNED || ME || '' });
+      if (!r.ok) throw new Error(r.message);
+      if (r.fileId) f.fileId = r.fileId;
+      t.on = false; done++; last = r;
+    }
+    if (!(last && last.errors && last.errors.length)) toast(last && last.added != null && !jobs.some((j) => !j.f.list) ? last.message : done + ' customer order' + (done === 1 ? '' : 's') + ' saved.');
+    COR_UP = null;
+    if (WT && last) WT.orders = last.orders;
+    loadTasks();
+  } catch (e) {
+    btn.disabled = false; renderCorUp();
+    if (isNetErr(e)) toast((done ? done + ' saved. ' : '') + 'No signal, so the rest weren’t saved. Try again.', true);
+    else if (e && /PIN|MANAGER/.test(e.message || '')) handleErr(e);
+    else toast((done ? done + ' saved. ' : '') + (e.message || 'Couldn’t save.'), true);
+  }
+}
+/* Add from the Goodshuffle pull sheet (or by hand). */
+function corGuess(sheet) {
+  const t = String((sheet && sheet.delivery) || '');
+  const md = t.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+  let date = dayKeyFor(0);
+  if (md) {
+    const now = new Date();
+    let y = md[3] ? Number(md[3].length === 2 ? '20' + md[3] : md[3]) : now.getFullYear();
+    if (!md[3] && Number(md[1]) < now.getMonth() + 1 - 6) y++;
+    date = y + '-' + String(md[1]).padStart(2, '0') + '-' + String(md[2]).padStart(2, '0');
+  }
+  const tm = t.match(/(\d{1,2}(?::\d{2})?\s*[ap]\.?m\.?)/i);
+  return { date, time: tm ? tm[1].replace(/\s+/g, ' ').toUpperCase().replace(/\./g, '') : '', type: /return|drop[\s-]*off by customer|customer drop/i.test(t) ? 'Drop-off' : 'Pick-up' };
+}
+function corAddOpen() { COR_ADD = { type: 'Pick-up', date: dayKeyFor(0), time: '', customer: '', contract: '', phone: '', notes: '', sheet: null, file: null }; renderCorAdd(); }
+function renderCorAdd() {
+  VIEW = 'coradd';
+  setChrome('coradd', 'Customer order');
+  const A = COR_ADD;
+  app.innerHTML = `<div class="ltitle"><h1>Add a customer order</h1><div class="lsub">A pick-up or drop-off at the warehouse</div></div>
+    <section class="card corform">
+      <label class="sbtn ${A.sheet ? 'gray' : 'fill'} corpdf">${icon('doc')}${A.sheet ? 'Pull sheet: ' + esc(A.fileName || 'added') + ' · change' : 'Pick the Goodshuffle pull sheet (PDF)'}<input type="file" accept="application/pdf,.pdf" class="corpdf-in" hidden></label>
+      ${A.sheet ? `<p class="muted" style="margin:6px 0 0;font-size:13px">${psCount(A.sheet)} lines read${A.sheet.delivery ? ' · ' + esc(A.sheet.delivery) : ''}</p>` : '<p class="muted" style="margin:6px 0 0;font-size:13px">It fills in the order and its items. You can also type them.</p>'}
+      <div class="seg" style="margin-top:14px">${['Pick-up', 'Drop-off'].map((t) => `<button type="button" class="${A.type === t ? 'on' : ''}" data-act="cortype" data-t="${t}">${t === 'Pick-up' ? 'Customer pick-up' : 'Customer drop-off'}</button>`).join('')}</div>
+      <label class="lbl" for="corCust">Customer</label><input id="corCust" type="text" maxlength="120" value="${esc(A.customer)}" placeholder="Name or company">
+      <div class="corrow"><div><label class="lbl" for="corContract">Contract #</label><input id="corContract" type="text" inputmode="numeric" value="${esc(A.contract)}"></div>
+        <div><label class="lbl" for="corPhone">Phone</label><input id="corPhone" type="tel" value="${esc(A.phone)}"></div></div>
+      <div class="corrow"><div><label class="lbl" for="corDate">Date</label><input id="corDate" type="date" value="${esc(A.date)}"></div>
+        <div><label class="lbl" for="corTime">Time</label><input id="corTime" type="text" value="${esc(A.time)}" placeholder="e.g. 10 AM"></div></div>
+      <label class="lbl" for="corNotes">Note for the team (optional)</label><textarea id="corNotes" rows="2" maxlength="1000" placeholder="Vehicle, who’s coming, balance, anything special">${esc(A.notes)}</textarea>
+      <button class="big" data-act="corsave" style="margin-top:14px">Save order</button></section>
+    <button class="linkbtn" data-act="jobs">← Back to the shop</button>`;
+}
+function corKeep() {
+  if (!COR_ADD) return;
+  const v = (id) => (($(id) || {}).value || '');
+  Object.assign(COR_ADD, { customer: v('#corCust'), contract: v('#corContract'), phone: v('#corPhone'), date: v('#corDate') || COR_ADD.date, time: v('#corTime'), notes: v('#corNotes') });
+}
+async function corPdf(input) {
+  const f = input.files && input.files[0];
+  input.value = '';
+  if (!f) return;
+  corKeep();
+  toast('Reading the pull sheet…');
+  try {
+    const sheet = psParse(await pdfText(f));
+    if (!psCount(sheet)) { toast('No items found. Is this a Goodshuffle pull sheet?', true); return; }
+    const g = corGuess(sheet);
+    Object.assign(COR_ADD, { sheet, file: f, fileName: f.name, contract: sheet.contract || COR_ADD.contract, customer: COR_ADD.customer || (sheet.title || '').replace(/\s*#\d+\s*$/, ''), date: g.date, time: g.time || COR_ADD.time, type: g.type });
+    renderCorAdd();
+  } catch (e) { toast(readErrText(e), true); }
+}
+async function corSave(btn) {
+  corKeep();
+  const A = COR_ADD;
+  if (!A.customer.trim() && !A.contract.trim()) { toast('Add the customer or the contract #.', true); return; }
+  btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const r = await callT('addCustomerOrder', 120000, PIN, { type: A.type, customer: A.customer, contract: A.contract, phone: A.phone, date: A.date, time: A.time, teamNote: A.notes,
+      items: A.sheet, pdf: A.file ? await psFileB64(A.file) : '', by: SIGNED || ME || '' });
+    if (!r.ok) { toast(r.message, true); btn.disabled = false; btn.textContent = 'Save order'; return; }
+    toast(r.message); COR_ADD = null;
+    if (WT) WT.orders = r.orders;
+    loadTasks();
+  } catch (e) { btn.disabled = false; btn.textContent = 'Save order'; if (isNetErr(e)) toast('No signal, so it wasn’t saved. Try again.', true); else handleErr(e); }
+}
+/* One order: its steps, items, pull sheet and proof. */
+async function corOpen(id) {
+  VIEW = 'corder';
+  setChrome('corder', 'Customer order');
+  const cached = ((WT && WT.orders) || []).find((o) => o.id === id);
+  if (cached) { COR = Object.assign({}, cached); renderCor(); } else loading('Loading the order…');
+  try {
+    const r = await callT('getCustomerOrder', 30000, PIN, id);
+    if (!r.ok) { toast(r.message, true); loadTasks(); return; }
+    if (VIEW === 'corder') { COR = Object.assign({}, r.order, { sched: r.order.sched || (cached && cached.sched) || '' }); renderCor(); }
+  } catch (e) { if (!isNetErr(e)) handleErr(e); else if (!cached) toast('No signal. Try again when you have signal.', true); }
+}
+function renderCor() {
+  const o = COR;
+  const help = COR_STEP_HELP[o.type];
+  const stepHtml = (k, n) => {
+    const s = o.steps[k];
+    const prevDone = k === 'stage' || o.steps.stage.done;
+    const proof = s.photos ? `<button class="linkbtn corph" data-act="corphotos" data-k="${k === 'sign' ? (s.via && /paper/i.test(s.via) ? 'receipt' : 'sig') : k}">${icon('camera')}${k === 'sign' ? (/paper/i.test(s.via) ? 'Signed receipt' : 'Signature') : s.photos + ' photo' + (s.photos === 1 ? '' : 's')}</button>` : '';
+    return `<div class="corstep${s.done ? ' done' : ''}"><span class="corn">${s.done ? icon('check') : n}</span>
+      <div class="grow"><b>${esc(s.label)}</b>${s.done ? `<small>${esc(s.by)} · ${esc(s.at)}${k === 'sign' && s.customer ? ' · signed by ' + esc(s.customer) : ''}</small>` : `<small>${esc(help[k])}</small>`}
+        ${k === 'load' && o.countNote ? `<div class="cornote">${esc(o.countNote)}</div>` : ''}${proof}</div>
+      ${s.done ? `<button class="linkbtn" data-act="corundo" data-k="${k}">Undo</button>` : prevDone ? `<button class="sbtn fill" data-act="${k === 'sign' ? 'corsign' : 'corstep'}" data-k="${k}">${k === 'sign' ? 'Sign-off' : o.type === 'Drop-off' && k === 'load' ? 'Check in' : 'Add photos'}</button>` : ''}</div>`;
+  };
+  const items = o.items && o.items.cats ? `<details class="card coritems"${o.done ? '' : ' open'}><summary><b>Items</b> · ${psCount(o.items)} lines</summary><ul class="ppitems">${o.items.cats.map((c) => `<li class="pscatli">${esc(c.name)}</li>` + c.items.map((it) => `<li${it.sub ? ' class="sub"' : ''}><b>${it.qty}</b> ${esc(it.name)}</li>`).join('')).join('')}</ul></details>` : '';
+  app.innerHTML = `<div class="ltitle"><h1 class="jsh1">${esc(o.customer || 'Customer order')}</h1><div class="lsub">${o.type === 'Pick-up' ? 'Customer pick-up' : 'Customer drop-off'}${o.contract ? ' · #' + esc(o.contract) : ''} · ${esc(o.date)}${o.time ? ' · ' + esc(o.time) : ''}${o.movedFrom ? ' · moved from ' + esc(o.movedFrom) : ''}</div></div>
+    ${o.phone || o.notes || o.file ? `<section class="card jssec">${o.phone ? `<a class="irow" href="tel:${esc(o.phone.replace(/\D/g, ''))}">${icon('phone')}<span>${esc(o.phone)}</span></a>` : ''}
+      ${o.notes ? `<div class="pre" style="margin:6px 0">${esc(o.notes)}</div>` : ''}
+      ${o.file ? `<button class="psjob" data-act="psview" data-file="${esc(o.file)}" data-t="Pull sheet · ${esc(o.customer)}">${icon('doc')}<span><b>Open the receipt (pull sheet PDF)</b><small>From Goodshuffle</small></span>${icon('chevR', 'chev')}</button>` : ''}</section>` : ''}
+    ${corNotesHtml(o)}
+    ${o.truck ? `<section class="card jssec cortruck"><div class="cortruckhd">${icon('truck')}<b>${o.type === 'Pick-up' ? 'Going out on an Tentwell truck' : 'An Tentwell truck is picking this up'}</b></div>
+        <p class="muted">Off the customer pickups list · by ${esc(o.truck.by)} · ${esc(o.truck.at)}</p>
+        <button class="sbtn gray" data-act="cortruckundo">Put it back on the pickups list</button></section>`
+      : `${o.sched ? `<section class="card jssec cortruck warn"><div class="cortruckhd">${icon('truck')}<b>On the truck schedule: ${esc(o.sched)}</b></div>
+        <p class="muted">${o.type === 'Pick-up' ? 'This contract is on the schedule as an Tentwell delivery. If the delivery team is taking it, take the customer pick-up off the list.' : 'This contract is on the schedule as an Tentwell pickup. If a truck is bringing it back, take the customer drop-off off the list.'}</p>
+        <button class="sbtn fill" data-act="cortruck">${o.type === 'Pick-up' ? 'Remove the pick-up · it’s going on the truck' : 'Remove the drop-off · a truck is getting it'}</button></section>` : ''}
+    <section class="card jssec corsteps">${stepHtml('stage', 1)}${stepHtml('load', 2)}${stepHtml('sign', 3)}</section>`}
+    ${items}
+    ${!o.done ? `<button class="linkbtn cortrucklink" data-act="cormove">${icon('calendar')}Move to another date</button>` : ''}
+    ${!o.truck && !o.done && !o.sched ? `<button class="linkbtn cortrucklink" data-act="cortruck">${icon('truck')}${o.type === 'Pick-up' ? 'Delivery team is taking this instead' : 'A truck is picking this up instead'}</button>` : ''}
+    ${WT && WT.canAdd ? `<button class="linkbtn" data-act="corrm" style="color:var(--bad)">Remove this order</button>` : ''}
+    <button class="linkbtn" data-act="jobs">← Back to the shop</button>`;
+}
+async function corSend(step, p, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  try {
+    const r = await callT('customerOrderStep', 120000, PIN, COR.id, step, Object.assign({ by: SIGNED || ME || '' }, p));
+    if (!r.ok) { toast(r.message, true); if (btn) { btn.disabled = false; btn.textContent = 'Save'; } return false; }
+    COR = r.order; toast(r.message);
+    if (WT && WT.orders) { const i = WT.orders.findIndex((x) => x.id === COR.id); if (i !== -1) WT.orders[i] = Object.assign({}, WT.orders[i], COR); }
+    if (VIEW === 'corder' || VIEW === 'corsign') { VIEW = 'corder'; setChrome('corder', 'Customer order'); renderCor(); }
+    return true;
+  } catch (e) { if (btn) { btn.disabled = false; btn.textContent = 'Save'; } if (isNetErr(e)) toast('No signal, so it wasn’t saved. Try again.', true); else handleErr(e); return false; }
+}
+async function corTruck(undo) {
+  const o = COR;
+  if (!undo && !(await ask(o.type === 'Pick-up' ? 'Delivery team taking this one?' : 'A truck picking this one up?',
+    (o.type === 'Pick-up' ? 'The customer pick-up comes off the list. ' : 'The customer drop-off comes off the list. ') + 'It stays on record with your name and the time, and you can put it back.', 'Take it off'))) return;
+  try {
+    const r = await callT('customerOrderTruck', 30000, PIN, o.id, { undo: !!undo, by: SIGNED || ME || '' });
+    if (!r.ok) { toast(r.message, true); return; }
+    toast(r.message);
+    if (WT) WT.orders = r.orders;
+    if (undo) { COR = Object.assign({}, r.order, { sched: o.sched || '' }); renderCor(); } else loadTasks();
+  } catch (e) { if (isNetErr(e)) toast('No signal, so it wasn’t saved. Try again.', true); else handleErr(e); }
+}
+/* Notes for whoever handles the order (sales leads and warehouse staff), with who and exactly when. */
+function corNotesHtml(o) {
+  const list = (o.teamNotes || []).slice().reverse();
+  const me = SIGNED || ME || '';
+  const mgr = !!(WT && WT.canAdd);
+  return `<section class="card jssec cornotes"><div class="jshd"><span class="grow">${icon('chat')}Notes for whoever handles this${list.length ? ` <em class="shopn">${list.length}</em>` : ''}</span></div>
+    ${list.length ? `<ul class="cornl">${list.map((n) => `<li><div class="cornh"><b>${esc(n.by)}</b>${n.role ? `<span class="cornrole">${esc(n.role)}</span>` : ''}<span class="cornat">${esc(n.at)}</span>${n.by === me || mgr ? `<button class="linkbtn cornrm" data-act="cornoterm" data-n="${esc(n.id)}" aria-label="Remove note">${icon('x')}</button>` : ''}</div><div class="cornt">${esc(n.text)}</div></li>`).join('')}</ul>`
+      : !o.teamNotes && o.noteCount ? '<p class="muted" style="margin:6px 0">Loading notes…</p>' : '<p class="muted" style="margin:6px 0 10px;font-size:14px">No notes yet. Add anything the next person should know: who’s coming, vehicle, balance, changes, where it’s staged.</p>'}
+    <textarea id="corNoteIn" rows="2" maxlength="1000" placeholder="Add a note for the team…"></textarea>
+    <button class="sbtn fill" data-act="cornoteadd" style="margin-top:8px">Add note</button></section>`;
+}
+async function corNoteAdd(btn) {
+  const el = $('#corNoteIn');
+  const text = ((el && el.value) || '').trim();
+  if (text.length < 2) { toast('Write the note first.', true); return; }
+  btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const r = await callT('addCustomerOrderNote', 30000, PIN, COR.id, { text, by: SIGNED || ME || '' });
+    if (!r.ok) { toast(r.message, true); btn.disabled = false; btn.textContent = 'Add note'; return; }
+    COR = Object.assign({}, r.order, { sched: COR.sched || '' });
+    corSyncBoard(COR);
+    toast(r.message); renderCor();
+  } catch (e) { btn.disabled = false; btn.textContent = 'Add note'; if (isNetErr(e)) toast('No signal, so the note wasn’t saved. It’s still in the box. Try again.', true); else handleErr(e); }
+}
+async function corNoteRemove(id) {
+  if (!(await ask('Remove this note?', 'It comes off the order for everyone.', 'Remove'))) return;
+  try {
+    const r = await callT('removeCustomerOrderNote', 30000, PIN, typeof MGR_PIN === 'string' ? MGR_PIN : '', COR.id, id);
+    if (!r.ok) { toast(r.message, true); return; }
+    COR = Object.assign({}, r.order, { sched: COR.sched || '' }); corSyncBoard(COR); toast(r.message); renderCor();
+  } catch (e) { if (isNetErr(e)) toast('No signal. Try again.', true); else handleErr(e); }
+}
+function corSyncBoard(o) {
+  if (!WT || !WT.orders) return;
+  const i = WT.orders.findIndex((x) => x.id === o.id);
+  if (i !== -1) WT.orders[i] = Object.assign({}, WT.orders[i], { noteCount: o.noteCount, lastNote: o.lastNote });
+}
+/* Move an order to another day: month calendar, time, optional reason. */
+function corMoveSheet() {
+  const o = COR, today = dayKeyFor(0);
+  let pick = o.dateKey || today;
+  const p0 = pick.split('-').map(Number);
+  let y = p0[0], m = p0[1] - 1;
+  const wrap = document.createElement('div');
+  wrap.className = 'sheetwrap';
+  const key = (yy, mm, dd) => yy + '-' + String(mm + 1).padStart(2, '0') + '-' + String(dd).padStart(2, '0');
+  let timeV = o.time || '', whyV = '';
+  const draw = () => {
+    const tEl = wrap.querySelector('#cmvTime'), wEl = wrap.querySelector('#cmvWhy');
+    if (tEl) timeV = tEl.value; if (wEl) whyV = wEl.value;
+    const first = new Date(y, m, 1), days = new Date(y, m + 1, 0).getDate(), lead = first.getDay();
+    const cells = [];
+    for (let i = 0; i < lead; i++) cells.push('<span></span>');
+    for (let dd = 1; dd <= days; dd++) { const k = key(y, m, dd); cells.push(`<button type="button" class="dpd${k === pick ? ' on' : ''}${k === today ? ' today' : ''}${k === o.dateKey ? ' was' : ''}" data-k="${k}">${dd}</button>`); }
+    wrap.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="Move to another date"><div class="sheetpanel dpp cmv">
+      <h3 style="margin:0 0 2px">Move ${o.type === 'Pick-up' ? 'pick-up' : 'drop-off'}</h3><p class="muted" style="margin:0 0 10px;font-size:14px">${esc(o.customer)} · now ${esc(o.date || 'no date')}${o.time ? ' · ' + esc(o.time) : ''}</p>
+      <div class="dphd"><button type="button" class="dpnav" data-n="-1" aria-label="Earlier month">${icon('chevL')}</button><b>${first.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}</b><button type="button" class="dpnav" data-n="1" aria-label="Later month">${icon('chevR')}</button></div>
+      <div class="dpgrid dpw">${['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((w) => `<span>${w}</span>`).join('')}</div>
+      <div class="dpgrid">${cells.join('')}</div>
+      <div class="corrow" style="margin-top:12px"><div><label class="lbl" for="cmvTime" style="margin-top:0">Time</label><input id="cmvTime" type="text" value="${esc(timeV)}" placeholder="e.g. 10 AM"></div>
+        <div><label class="lbl" for="cmvWhy" style="margin-top:0">Why (optional)</label><input id="cmvWhy" type="text" maxlength="300" value="${esc(whyV)}" placeholder="Client asked"></div></div>
+</div>
+      <button class="big cmvsave" type="button">Move to ${esc(new Date(pick + 'T12:00').toLocaleDateString('en-US', { weekday: 'short', month: 'numeric', day: 'numeric' }))}</button>
+      <button class="cancel" type="button" data-x="1">Cancel</button></div>`;
+  };
+  draw();
+  const close = () => { wrap.classList.remove('show'); setTimeout(() => wrap.remove(), 300); };
+  wrap.addEventListener('click', async (e) => {
+    if (e.target === wrap || e.target.closest('[data-x]')) { close(); return; }
+    const n = e.target.closest('.dpnav');
+    if (n) { m += Number(n.dataset.n); if (m < 0) { m = 11; y--; } if (m > 11) { m = 0; y++; } draw(); wrap.classList.add('show'); return; }
+    const dbtn = e.target.closest('.dpd[data-k]');
+    if (dbtn) { pick = dbtn.dataset.k; draw(); wrap.classList.add('show'); return; }
+    const go = e.target.closest('.cmvsave');
+    if (go) {
+      go.disabled = true; go.textContent = 'Moving…';
+      try {
+        const r = await callT('moveCustomerOrder', 30000, PIN, o.id, { date: pick, time: wrap.querySelector('#cmvTime').value.trim(), why: wrap.querySelector('#cmvWhy').value.trim(), by: SIGNED || ME || '' });
+        if (!r.ok) { toast(r.message, true); go.disabled = false; draw(); wrap.classList.add('show'); return; }
+        toast(r.message); close();
+        if (WT) WT.orders = r.orders;
+        COR = Object.assign({}, r.order, { sched: COR.sched || '' }); renderCor();
+      } catch (x) { go.disabled = false; draw(); wrap.classList.add('show'); if (isNetErr(x)) toast('No signal, so it wasn’t moved. Try again.', true); else handleErr(x); }
+    }
+  });
+  document.body.appendChild(wrap);
+  requestAnimationFrame(() => wrap.classList.add('show'));
+}
+/* Photos (and the check-in count) for steps 1 and 2. */
+function corStepSheet(k) {
+  const o = COR, list = [];
+  const checkin = o.type === 'Drop-off' && k === 'load';
+  const wrap = document.createElement('div');
+  wrap.className = 'sheetwrap';
+  const draw = () => {
+    wrap.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(o.steps[k].label)}"><div class="sheetpanel raddp">
+      <h3 style="margin:0 0 2px">${esc(o.steps[k].label)}</h3><p class="muted" style="margin:0 0 12px;font-size:14px">${esc(COR_STEP_HELP[o.type][k])}</p>
+      ${checkin ? `<label class="lbl" for="corCount" style="margin-top:0">Count and condition</label><textarea id="corCount" rows="3" placeholder="All back and clean, or what’s missing or damaged"></textarea>` : ''}
+      <div class="raddbtns"><label class="sbtn fill">${icon('camera')}Take a photo<input type="file" accept="image/*" capture="environment" hidden></label>
+        <label class="sbtn gray">${icon('plus')}Choose photos<input type="file" accept="image/*" multiple hidden></label></div>
+      <div class="thumbs raddthumbs">${list.map((d, i) => `<div class="thumb"><img src="${d}" alt=""><button type="button" data-rm="${i}" aria-label="Remove photo">${icon('x')}</button></div>`).join('')}</div>
+      <button class="big raddsave" type="button" style="margin-top:14px">${list.length ? 'Save with ' + list.length + ' photo' + (list.length === 1 ? '' : 's') : checkin ? 'Save check-in' : 'Save'}</button></div>
+      <button class="cancel" type="button" data-x="1">Cancel</button></div>`;
+  };
+  draw();
+  const close = () => { wrap.classList.remove('show'); setTimeout(() => wrap.remove(), 300); };
+  wrap.addEventListener('change', async (e) => {
+    const inp = e.target.closest('input[type=file]');
+    if (!inp) return;
+    const note = ($('#corCount') || {}).value;
+    for (const f of [...inp.files].slice(0, 12 - list.length)) { try { list.push(await resizeImage(f, 1280)); } catch (x) { toast('One photo couldn’t be read.', true); } }
+    inp.value = ''; draw(); wrap.classList.add('show'); if (note && $('#corCount')) $('#corCount').value = note;
+  });
+  wrap.addEventListener('click', async (e) => {
+    if (e.target === wrap || e.target.closest('[data-x]')) { close(); return; }
+    const rm = e.target.closest('[data-rm]'); if (rm) { const note = ($('#corCount') || {}).value; list.splice(Number(rm.dataset.rm), 1); draw(); wrap.classList.add('show'); if (note && $('#corCount')) $('#corCount').value = note; return; }
+    const go = e.target.closest('.raddsave');
+    if (go) {
+      const note = (($('#corCount') || {}).value || '').trim();
+      if (!checkin && !list.length) { toast('Take at least one photo.', true); return; }
+      if (checkin && !note) { toast('Write the count: all back, or what’s missing or damaged.', true); return; }
+      if (await corSend(k, { photos: list, note }, go)) close();
+    }
+  });
+  document.body.appendChild(wrap);
+  requestAnimationFrame(() => wrap.classList.add('show'));
+}
+/* Customer sign-off: signature on this phone (same pad as the delivery sign-off), or a photo of the signed receipt. */
+function corSignOpen(mode) {
+  COR_SIGN = { mode: mode || 'sig', receipt: null };
+  VIEW = 'corsign';
+  setChrome('corsign', 'Customer sign-off');
+  renderCorSign();
+}
+function renderCorSign() {
+  const o = COR, S = COR_SIGN;
+  const keepName = ($('#corSignName') || {}).value || '';
+  app.innerHTML = `<div class="ltitle"><h1 class="jsh1">${esc(o.customer || 'Customer')}</h1><div class="lsub">${o.type === 'Pick-up' ? 'Picking up' : 'Dropping off'}${o.contract ? ' #' + esc(o.contract) : ''}</div></div>
+    ${o.items && o.items.cats ? `<section class="card jssec"><div class="jshd"><span class="grow">${icon('box')}${o.type === 'Pick-up' ? 'What they’re taking' : 'What they brought back'}</span></div><ul class="ppitems csitems">${o.items.cats.map((c) => `<li class="pscatli">${esc(c.name)}</li>` + c.items.map((it) => `<li${it.sub ? ' class="sub"' : ''}><b>${it.qty}</b> ${esc(it.name)}</li>`).join('')).join('')}</ul></section>` : ''}
+    <section class="card jssec cssign">
+      <div class="seg" style="margin-bottom:12px"><button type="button" class="${S.mode === 'sig' ? 'on' : ''}" data-act="corsignmode" data-m="sig">Sign on this phone</button><button type="button" class="${S.mode === 'receipt' ? 'on' : ''}" data-act="corsignmode" data-m="receipt">Photo of signed receipt</button></div>
+      <label class="lbl" for="corSignName" style="margin-top:0">Customer name</label><input id="corSignName" type="text" autocomplete="name" autocapitalize="words" maxlength="80" placeholder="First and last name">
+      ${S.mode === 'sig' ? `<p class="csstate" style="margin-top:12px">${o.type === 'Pick-up' ? 'I received the items listed above in good condition.' : 'I returned the items listed above.'}</p>
+        <div class="cspadhd"><span class="lbl" style="margin:0">Signature</span><button type="button" class="linkbtn" data-act="csclear">Clear</button></div>
+        <div class="cspad"><canvas id="csPad" aria-label="Signature box. Sign with your finger."></canvas><span class="cshint">Sign here with your finger</span></div>`
+      : `${S.receipt ? `<div class="thumbs" style="margin-top:12px"><div class="thumb"><img src="${S.receipt}" alt="Signed receipt"></div></div>` : ''}
+        <label class="sbtn ${S.receipt ? 'gray' : 'fill'} csphoto" style="margin-top:12px">${icon('camera')}${S.receipt ? 'Retake photo' : 'Take a photo of the signed receipt'}<input type="file" accept="image/*" capture="environment" class="correc-in" hidden></label>`}
+      <button class="big" type="button" data-act="corsignsave" style="margin-top:16px">Save sign-off</button></section>
+    <button class="linkbtn" data-act="jobs">← Back to the order</button>`;
+  if (keepName) $('#corSignName').value = keepName;
+  if (S.mode === 'sig') csPadInit();
+}
+async function corSignSave(btn) {
+  const name = (($('#corSignName') || {}).value || '').trim();
+  if (name.length < 2) { toast('Type the customer’s name.', true); return; }
+  const p = { name };
+  if (COR_SIGN.mode === 'sig') { if (!CS_PAD || CS_PAD.ink < 8) { toast('Have the customer sign in the box.', true); return; } p.sig = csPadPng(); }
+  else { if (!COR_SIGN.receipt) { toast('Take a photo of the signed receipt.', true); return; } p.receipt = COR_SIGN.receipt; }
+  await corSend('sign', p, btn);
+}
+/* Look at the order's photos, signature or receipt. */
+async function corPhotos(kind) {
+  const titles = { stage: COR.steps.stage.label + ' photos', load: COR.steps.load.label + ' photos', sig: 'Customer signature', receipt: 'Signed receipt' };
+  const el = mvShell(titles[kind] || 'Photos');
+  let i = 0, count = 1;
+  const show = async () => {
+    el.querySelector('.phvimg').innerHTML = '<span class="phvload">Loading…</span>';
+    try {
+      const r = await callT('getCustomerOrderPhoto', 45000, PIN, COR.id, kind, i);
+      if (!MV || MV.el !== el) return;
+      if (!r.ok) { el.querySelector('.phvimg').innerHTML = `<span class="phvload">${esc(r.message)}</span>`; return; }
+      count = r.count || 1;
+      el.querySelector('.phvimg').innerHTML = `<div class="hofull">${count > 1 ? `<div class="hobar"><span></span><span>${i + 1} of ${count}</span><span><button class="sbtn gray" data-go="${i - 1}"${i ? '' : ' disabled'} aria-label="Previous photo">${icon('chevL')}</button><button class="sbtn gray" data-go="${i + 1}"${i < count - 1 ? '' : ' disabled'} aria-label="Next photo">${icon('chevR')}</button></span></div>` : ''}<div class="hoimg"><img src="${r.data}" alt="${esc(titles[kind] || 'Photo')}"></div></div>`;
+    } catch (e) { if (MV && MV.el === el) el.querySelector('.phvimg').innerHTML = `<span class="phvload">${isNetErr(e) ? 'No signal. Try again when you have signal.' : 'The photo couldn’t load.'}</span>`; }
+  };
+  el.querySelector('.phvimg').onclick = (e) => { const g = e.target.closest('[data-go]'); if (g && !g.disabled) { i = Number(g.dataset.go); show(); } };
+  show();
+}
+document.addEventListener('change', async (e) => {
+  const t = e.target;
+  if (!t || !t.classList) return;
+  if (t.classList.contains('corpdf-in')) corPdf(t);
+  else if (t.classList.contains('corup-in')) corUpFiles(t);
+  else if (t.classList.contains('correc-in')) {
+    const f = t.files && t.files[0]; t.value = '';
+    if (f && COR_SIGN) { try { COR_SIGN.receipt = await resizeImage(f, 1600); renderCorSign(); } catch (x) { toast('That photo couldn’t be read.', true); } }
+  }
+});

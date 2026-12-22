@@ -1,0 +1,103 @@
+/* ---------- Manager dashboard ---------- */
+let MGR_PIN = '';
+try { MGR_PIN = localStorage.getItem('twMgrPin') || ''; } catch (e) {}
+let MGR_MODE = 'business';
+try { MGR_MODE = localStorage.getItem('twMgrMode') || 'business'; } catch (e) {}
+let MGR_PERIOD = '90';
+try { MGR_PERIOD = localStorage.getItem('twMgrPeriod') || '90'; } catch (e) {}
+
+function showMgrLogin(error) {
+  VIEW = 'mgrlogin';
+  setChrome('mgrlogin');
+  app.innerHTML = `<div class="ltitle"><h1>Manager</h1><div class="lsub">Sales, operations and crew results</div></div><div class="card">
+    <h2>Manager or owner PIN</h2>
+    <p class="muted">The manager PIN opens Operations; the owner PIN opens the Business view. This phone will remember it.</p>
+    ${error ? `<div class="errs">${esc(error)}</div>` : ''}
+    <input type="tel" inputmode="numeric" id="mgrpin" placeholder="PIN" autocomplete="off">
+    <div style="height:12px"></div>
+    <button class="big" data-act="mgrpin">Open dashboard</button>
+  </div>
+  <button class="linkbtn" data-act="signmgr">Have an account? Sign in with your email</button>`;
+  window.scrollTo(0, 0);
+}
+
+async function submitMgrPin() {
+  const val = ($('#mgrpin').value || '').trim();
+  if (!val) return;
+  loading('Checking…');
+  try {
+    const ok = await callT('checkManager', 15000, val);
+    if (!ok) { showMgrLogin('That isn’t the manager or owner PIN.'); return; }
+    if (MGR_PIN !== val) { try { Object.keys(localStorage).filter((k) => k.indexOf('twMgr_') === 0).forEach((k) => localStorage.removeItem(k)); } catch (e) {} }
+    MGR_PIN = val;
+    try { localStorage.setItem('twMgrPin', val); } catch (e) {}
+    $('#mgrTab').hidden = false; updateNav();
+    loadManager();
+  } catch (e) {
+    showMgrLogin(isNetErr(e) ? 'No signal. Try again when you’re connected.' : ((e && e.message) || String(e)));
+  }
+}
+
+/** The server said no: with accounts, the role isn't high enough; with the shared PIN, it changed. */
+function mgrDenied() {
+  if (String(PIN).indexOf('A.') === 0) { toast('Your account doesn’t have access to that. Ask the owner.', true); refreshRole(); loadJobs(); return; }
+  MGR_PIN = ''; try { localStorage.removeItem('twMgrPin'); } catch (x) {} $('#mgrTab').hidden = true; updateNav(); showMgrLogin('Enter the manager PIN again.');
+}
+
+/* Manager state lives here so the Today screens can check it; the manager screens themselves load on demand. */
+let REVIEW = null;
+let REVIEW_Q = null;
+let RV_FILTER = 'all';
+let RV_TRUCK = '';
+let EDIT = null;
+function setChips(group, values) {
+  const box = document.querySelector(`.chips[data-group="${group}"]`);
+  if (!box) return;
+  const want = (values || []).filter(Boolean);
+  box.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', want.indexOf(c.dataset.val) !== -1));
+}
+function setVal(id, v) { const el = document.getElementById(id); if (el && v != null) el.value = v; }
+let FIX_DATE = '';
+
+/*
+ * Manager screens (dashboard, review, fix reports, edits) are a separate file the server only sends after the
+ * manager PIN is accepted, so crew phones never download them. The code is kept on the phone so it opens
+ * instantly next time, and fetched again only when a new version has been deployed (MGR_HASH changes).
+ */
+let MGR_READY = null;
+function ensureMgr() {
+  if (window.MGR_LOADED) return Promise.resolve();
+  if (MGR_READY) return MGR_READY;
+  MGR_READY = (async () => {
+    let code = '';
+    const saved = read('twMgrCode', null);
+    if (saved && saved.v === MGR_HASH && saved.code) code = saved.code;
+    else {
+      try {
+        const r = await callT('getManagerCode', 30000, MGR_PIN);
+        code = r.code;
+        save('twMgrCode', { v: r.v, code: code });
+      } catch (e) {
+        if (saved && saved.code && isNetErr(e)) code = saved.code; /* offline: last version on this phone */
+        else { MGR_READY = null; throw e; }
+      }
+    }
+    const s = document.createElement('script');
+    s.textContent = code;
+    document.head.appendChild(s);
+    if (!window.MGR_LOADED) { MGR_READY = null; try { localStorage.removeItem('twMgrCode'); } catch (e) {} throw new Error('The manager screens didn’t load. Try again.'); }
+  })();
+  return MGR_READY;
+}
+function approveRv(...a) { const me = approveRv; return ensureMgr().then(() => { if (window.approveRv === me) throw new Error('Manager screens missing'); return window.approveRv(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function fixAction(...a) { const me = fixAction; return ensureMgr().then(() => { if (window.fixAction === me) throw new Error('Manager screens missing'); return window.fixAction(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function loadFix(...a) { const me = loadFix; return ensureMgr().then(() => { if (window.loadFix === me) throw new Error('Manager screens missing'); return window.loadFix(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function loadManager(...a) { const me = loadManager; return ensureMgr().then(() => { if (window.loadManager === me) throw new Error('Manager screens missing'); return window.loadManager(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function loadReview(...a) { const me = loadReview; return ensureMgr().then(() => { if (window.loadReview === me) throw new Error('Manager screens missing'); return window.loadReview(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function openEdit(...a) { const me = openEdit; return ensureMgr().then(() => { if (window.openEdit === me) throw new Error('Manager screens missing'); return window.openEdit(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function renderReview(...a) { const me = renderReview; return ensureMgr().then(() => { if (window.renderReview === me) throw new Error('Manager screens missing'); return window.renderReview(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function reviewShown(...a) { const me = reviewShown; return ensureMgr().then(() => { if (window.reviewShown === me) throw new Error('Manager screens missing'); return window.reviewShown(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function rvRange(...a) { const me = rvRange; return ensureMgr().then(() => { if (window.rvRange === me) throw new Error('Manager screens missing'); return window.rvRange(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function saveAdjust(...a) { const me = saveAdjust; return ensureMgr().then(() => { if (window.saveAdjust === me) throw new Error('Manager screens missing'); return window.saveAdjust(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function saveSiteTimes(...a) { const me = saveSiteTimes; return ensureMgr().then(() => { if (window.saveSiteTimes === me) throw new Error('Manager screens missing'); return window.saveSiteTimes(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }
+function saveSwitch(...a) { const me = saveSwitch; return ensureMgr().then(() => { if (window.saveSwitch === me) throw new Error('Manager screens missing'); return window.saveSwitch(...a); }).catch((e) => { const m = (e && e.message) || String(e); if (m.indexOf('MANAGER') !== -1) { mgrDenied(); return; } handleErr(e); }); }

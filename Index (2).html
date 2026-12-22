@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<base target="_top">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<?!= include_('Styles') ?>
+</head>
+<body>
+<div id="boot" role="status" aria-label="Opening Tentwell Crew"><div class="bootbrand"><svg class="bootmark" aria-hidden="true" viewBox="0 0 100 112" fill="currentColor"> <defs> <mask id="bootCut" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="112"> <rect width="100" height="112" fill="#fff"/> <path fill="#000" d="M47.2 29 C45 35 37 41 32.6 47.2 L41.2 47.2 C42.8 40.4 45.4 34.6 47.2 29 Z"/> <path fill="#000" d="M52.8 29 C55 35 63 41 67.4 47.2 L58.8 47.2 C57.2 40.4 54.6 34.6 52.8 29 Z"/> <path fill="#000" d="M49.2 33 C47.8 38 46.4 42.6 45.6 47.2 L48.4 47.2 C48.6 42.6 48.8 38 49.2 33 Z"/> <path fill="#000" d="M50.8 33 C52.2 38 53.6 42.6 54.4 47.2 L51.6 47.2 C51.4 42.6 51.2 38 50.8 33 Z"/> </mask> </defs> <rect x="49.2" y="1.5" width="1.6" height="20" rx="0.6"/> <path d="M50.4 2.2 L61 3 L58.2 6 L61 9 L50.4 9.2 Z"/> <path mask="url(#bootCut)" d="M50 18.5 C49 27 41 32.5 34.4 39.4 C30.4 43.4 28.4 46.4 28.2 49.6 L71.8 49.6 C71.6 46.4 69.6 43.4 65.6 39.4 C59 32.5 51 27 50 18.5 Z"/> <path d="M28 49 H72 V51.4 C72 54.6 70.2 55.4 68.6 53.6 C68.8 55.8 65.6 55.8 64 53.6 C62.4 55.8 59.2 55.8 57.6 53.6 C56 55.8 52.8 55.8 51.2 53.6 C49.6 55.8 46.4 55.8 44.8 53.6 C43.2 55.8 40 55.8 38.4 53.6 C36.8 55.8 33.6 55.8 32 53.6 C30.4 55.8 29.2 55.6 28.6 53.6 C28.2 53 28 52.2 28 51.4 Z"/> <path d="M26.2 56.6 C21.8 59.6 17.4 63.8 15.6 69.4 C13.4 76.6 16.2 83.6 23 86.6 C30.2 89.6 38.6 87.4 44 82 C44.2 90.2 41 97.4 35.6 102.6 L34.6 105.6 H65.4 L64.4 102.6 C59 97.4 55.8 90.2 56 82 C61.4 87.4 69.8 89.6 77 86.6 C83.8 83.6 86.6 76.6 84.4 69.4 C82.6 63.8 78.2 59.6 73.8 56.6 C72.2 57.8 69.8 57.8 68 56.4 C66.4 57.8 63.2 57.8 61.6 56.4 C60 57.8 56.8 57.8 55.2 56.4 C53.6 57.8 50.4 57.8 48.8 56.4 C47.2 57.8 44 57.8 42.4 56.4 C40.8 57.8 37.6 57.8 36 56.4 C34.4 57.8 31.2 57.8 29.6 56.4 C28.6 57.2 27.2 57.3 26.2 56.6 Z"/> </svg><div class="bword">TENTWELL EVENT RENTALS</div><div class="bsub">CREW APP</div></div><div class="bspin"></div></div>
+<header id="topbar">
+  <button class="back" data-act="jobs"><span id="backIc"></span><span id="backLbl">Today</span></button>
+  <div class="htitle" id="htitle"></div>
+  <button class="brand" data-act="home" aria-label="Home: today’s jobs"><h1>Tentwell Event Rentals</h1><div class="sub" id="sub"></div></button>
+  <div class="hbtns">
+    <button class="hbtn langbtn" id="langBtn" data-act="lang" data-noes aria-label="Español">ES</button>
+    <button class="hbtn" id="themeBtn" data-act="theme" aria-label="Appearance"></button>
+    <button class="hbtn" id="refreshBtn" data-act="refresh" aria-label="Refresh" hidden></button>
+    <button id="scoreBtn" data-act="scores" aria-label="Scoreboard" hidden></button>
+  </div>
+  <div id="net" class="netbar" hidden></div>
+</header>
+<main id="app"></main>
+<nav class="tabbar" id="tabbar" aria-label="Main">
+  <div class="tbrand"><span data-ic="spade"></span><span><b>Tentwell CREW</b><small>Party Rental</small></span></div>
+  <span class="tgroup">Work</span>
+  <button data-act="home" data-tab="list"><span data-ic="today"></span>Today</button>
+  <button data-act="calendar" data-tab="calendar"><span data-ic="calendar"></span>Calendar</button>
+  <button data-act="shop" data-tab="tasks" id="shopTab"><span data-ic="box"></span>Shop</button>
+  <button data-act="scores" data-tab="scores"><span data-ic="trophy"></span>Scores</button>
+  <button data-act="me" data-tab="me" id="meTab"><span data-ic="person"></span>My settings</button>
+  <span class="tgroup" id="tgManage" hidden>Manage</span>
+  <button data-act="manager" data-tab="manager" data-m="ops" id="mgrTab" hidden><span data-ic="chart"></span><span class="tl-m" id="mgrTabM">Manager</span><span class="tl-d" id="mgrTabD">Operations</span></button>
+  <button class="tdesk" data-act="crewmgr" data-tab="mgrcrew" id="crewTab" hidden><span data-ic="person"></span>Crew</button>
+  <button class="tdesk" data-act="manager" data-tab="sales" data-m="sales" id="salesTab" hidden><span data-ic="trendUp"></span>Sales</button>
+  <button class="tdesk" data-act="manager" data-tab="business" data-m="business" id="bizTab" hidden><span data-ic="money"></span>Owner</button>
+  <button data-act="assistant" data-tab="mgrassist" id="asTab" hidden><span data-ic="chat"></span>Assistant</button>
+  <span class="tgroup" id="tgAdmin" hidden>Admin</span>
+  <button class="tdesk" data-act="settings" data-tab="settings" id="setTab" hidden><span data-ic="sliders"></span>App settings</button>
+  <div class="tuser" id="tuser" hidden></div>
+</nav>
+
+<script>
+const MGR_HASH = '<?= mgrHash ?>';
+<?!= include_('js_base') ?>
+<?!= include_('js_i18n') ?>
+<?!= include_('js_offline_jobs') ?>
+<?!= include_('js_truck_calendar') ?>
+<?!= include_('js_manager_login') ?>
+<?!= include_('js_site_handoff') ?>
+<?!= include_('js_report_form') ?>
+<?!= include_('js_runback') ?>
+<?!= include_('js_loadcheck') ?>
+<?!= include_('js_pullsheet') ?>
+<?!= include_('js_checkout') ?>
+<?!= include_('js_tasks') ?>
+<?!= include_('js_video') ?>
+<?!= include_('js_me') ?>
+<?!= include_('js_submit_events') ?>
+</script>
+</body>
+</html>

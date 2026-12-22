@@ -1,0 +1,475 @@
+/* ---------- My settings (everyone): my info, PIN, notifications, this phone ---------- */
+let MY = null, MY_PIN = false;
+async function loadMe() {
+  VIEW = 'me';
+  setChrome('me');
+  const cached = read('twMe2', null);
+  const acct = String(PIN || '').indexOf('A.') === 0;
+  if (!acct) { MY = { signedIn: false }; renderMe(); return; }
+  if (cached && cached.name === SIGNED) { MY = cached; renderMe(); } else loading('Loading your settings…', 'scores');
+  try {
+    const r = await callT('getMySettings', 20000, PIN);
+    MY = r; save('twMe2', r);
+    if (VIEW === 'me') renderMe();
+  } catch (e) {
+    if (VIEW !== 'me') return;
+    if (isNetErr(e) && MY) { toast('No signal. Showing the last copy.', true); return; }
+    handleErr(e);
+  }
+}
+function meSwitch(key, on, label, note, disabled) {
+  return `<div class="setrow"><div class="setl"><b>${esc(label)}</b>${note ? `<small>${note}</small>` : ''}</div><button class="switch" role="switch" aria-checked="${on ? 'true' : 'false'}" aria-label="${esc(label)}" data-act="mynotify" data-k="${key}"${disabled ? ' disabled' : ''}><span></span></button></div>`;
+}
+/* Push notifications for this person on this phone. */
+function pushCard(M) {
+  if (!M.push) return '';
+  const n = M.notify || {};
+  const H = PUSH_HOST;
+  let state;
+  if (!H) state = `<small>Open Tentwell Crew from its home-screen icon to get notifications. ${/iPhone|iPad/.test(navigator.userAgent) ? 'On iPhone: open the crew link in Safari, tap Share › Add to Home Screen, then open it from the icon.' : 'Open the crew link in Chrome and tap Install.'}</small>`;
+  else if (!H.supported) state = `<small>${H.ios && !H.standalone ? 'On iPhone, notifications only work from the home-screen icon (Share › Add to Home Screen in Safari).' : 'This phone or browser can’t get notifications. Try Chrome on Android, or the home-screen icon on iPhone.'}</small>`;
+  else if (H.perm === 'denied') state = `<small>Notifications are blocked for Tentwell Crew on this phone. Turn them on in the phone’s Settings › Notifications (or Chrome › Site settings), then come back.</small>`;
+  else if (H.perm === 'granted' && H.on) state = `<small class="okc">On for this phone.</small>`;
+  const on = H && H.supported && H.perm === 'granted' && H.on;
+  let h = `<section class="card setcard"><div class="setch"><div><h3>Push notifications</h3>${state || '<small>Get a notification on this phone the moment something needs you.</small>'}</div>
+    ${H && H.supported && H.perm !== 'denied' && !on ? `<button class="sbtn fill" data-act="pushon">Turn on</button>` : ''}</div>`;
+  h += meSwitch('pushRunbacks', n.pushRunbacks !== false, 'Runbacks', 'When a runback is logged on a job you’re the sales lead for, or if you’re on the runback list.');
+  h += meSwitch('pushSteps', n.pushSteps !== false, 'Missing steps', M.mgr ? 'Trucks that start without load checks, checkouts to approve, and the morning count of missing reports.' : 'A reminder in the evening when your truck still needs a job report, time sheet or checkout.');
+  if (on) h += `<div class="setrow"><div class="setl"><b>Test it</b><small>Sends a notification to your phones.</small></div><button class="sbtn gray" data-act="pushtest">Send a test</button></div>`;
+  return h + `</section>`;
+}
+function renderMe() {
+  const M = MY || { signedIn: false };
+  const who = SIGNED || ME || '';
+  let h = `<div class="ltitle"><h1>My settings</h1><div class="lsub">${M.signedIn ? `${esc(M.name)} · ${esc(M.role)}` : 'Your settings on this phone'}</div></div><div class="mewrap">`;
+  if (M.signedIn && ME_SIGNED && ME) h += `<button class="card pmine" data-act="myprofile"><span class="pav sm" style="background:${hexA(truckColor(ME), 0.16)};color:${truckColor(ME)}">${esc(profInit(ME))}</span><span class="grow"><b>My profile</b><small>Your score, on-time streak, clock-ins and schedule</small></span>${icon('chevR', 'chev')}</button>`;
+  if (M.signedIn) {
+    /* My info */
+    h += `<section class="card setcard"><div class="setch"><div><h3>My info</h3><small>You sign in with your phone number${M.mgr ? ', and get your sign-in code by text or email' : ''}.</small></div></div>
+      <div class="setrow col"><div class="setl"><b>Name</b><small>Ask the office to change how your name is spelled.</small></div><div class="mefixed">${esc(M.name)}</div></div>
+      <div class="setrow col"><div class="setl"><b>Phone number</b></div><div class="setf"><input type="tel" id="mePhone" value="${esc(M.phone)}" inputmode="tel" autocomplete="tel" placeholder="(555) 555-0123"><button class="sbtn fill" data-act="myprofile" data-f="phone">Save</button></div></div>
+      ${M.mgr ? `<div class="setrow col"><div class="setl"><b>Email</b><small>For sign-in codes and alert emails.</small></div><div class="setf"><input type="text" id="meEmail" value="${esc(M.email)}" inputmode="email" autocomplete="email" placeholder="you@example.com"><button class="sbtn fill" data-act="myprofile" data-f="email">Save</button></div></div>` : ''}
+    </section>`;
+    /* PIN */
+    {
+      const first = M.mgr && !M.pinSet;
+      h += `<section class="card setcard"><div class="setch"><div><h3>My PIN</h3><small>${first ? 'You don’t have a PIN yet. Make one so you can sign in with your phone number and PIN (a code still works if you forget it).' : 'The 6 digits you sign in with. Changing it signs you out on any other phone.'}</small></div>${MY_PIN ? '' : `<button class="sbtn fill" data-act="mypinopen">${first ? 'Make a PIN' : 'Change PIN'}</button>`}</div>
+        ${MY_PIN ? `<div class="stform" style="margin:0 16px 14px">${first ? '' : `<label class="lbl" for="mePinCur" style="margin-top:0">Current PIN</label><input type="password" id="mePinCur" inputmode="numeric" maxlength="6" autocomplete="current-password">`}
+          <label class="lbl" for="mePinNew"${first ? ' style="margin-top:0"' : ''}>New PIN (6 digits)</label><input type="password" id="mePinNew" inputmode="numeric" maxlength="6" autocomplete="new-password">
+          <label class="lbl" for="mePinNew2">New PIN again</label><input type="password" id="mePinNew2" inputmode="numeric" maxlength="6" autocomplete="new-password">
+          <div class="wtbtns" style="margin-top:12px"><button class="sbtn fill" data-act="mypinsave">Save new PIN</button><button class="sbtn gray" data-act="mypincancel">Cancel</button></div></div>` : ''}
+      </section>`;
+    }
+    /* Notifications */
+    const n = M.notify || {}, on = M.on || {};
+    h += `<section class="card setcard"><div class="setch"><div><h3>Notifications</h3><small>Texts come from the Tentwell company number. Emails come from the Tentwell Crew App.</small></div></div>
+      ${meSwitch('schedTexts', n.schedTexts, 'Text me when my schedule changes', on.schedTexts ? 'When your truck or start time changes in the next 3 days, or you’re added or taken off a day.' : 'Schedule texts are turned off for the whole company right now. Your choice is saved for when they’re on.')}`;
+    if (M.mgr) {
+      h += `<div class="setrow"><div class="setl"><b>Send my sign-in code by</b><small>${on.smsCodes ? 'If a text doesn’t go through, it comes by email.' : 'Texting codes is off for the company, so codes come by email.'}</small></div>
+        <div class="seg meseg"><button class="${n.codeBy !== 'email' ? 'on' : ''}" data-act="mycodeby" data-v="text">Text</button><button class="${n.codeBy === 'email' ? 'on' : ''}" data-act="mycodeby" data-v="email">Email</button></div></div>`;
+      h += meSwitch('alerts', n.alerts, 'Email me alerts', 'Missing reports in the morning, trucks that start without load checks, runbacks, after-hours checkouts.', !M.email);
+    }
+    h += `</section>` + pushCard(M);
+    h += `<section class="card setcard"><div class="setrow"><div class="setl"><b>Sign out on other phones</b><small>Lost a phone or signed in on someone else’s? This ends every sign-in except this one.${M.last ? ` Last sign-in: ${esc(M.last)}.` : ''}</small></div><button class="sbtn gray" data-act="myothers">Sign out others</button></div></section>`;
+  } else {
+    h += `<section class="card setcard"><div class="setrow"><div class="setl"><b>Personal settings</b><small>Your own info, PIN and notifications show here once you sign in with your phone number.</small></div></div></section>`;
+  }
+  /* This phone */
+  h += `<section class="card setcard"><div class="setch"><div><h3>This phone</h3></div></div>
+    <div class="setrow"><div class="setl"><b>Appearance</b></div><div class="seg meseg">${[['auto', 'Auto'], ['light', 'Light'], ['dark', 'Dark']].map(([k, l]) => `<button class="${THEME === k ? 'on' : ''}" data-act="mytheme" data-v="${k}">${l}</button>`).join('')}</div></div>
+    ${String(PIN || '').indexOf('A.') === 0 ? '' : `<div class="setrow"><div class="setl"><b>Who is using this phone</b><small>${esc(who || 'Not picked')}</small></div></div>`}
+    <div class="setrow"><div class="setl"><b>Sign out</b><small>${M.signedIn ? 'You’ll sign in again with your phone number.' : 'Signs this phone out of the app.'}</small></div><button class="sbtn gray" data-act="mysignout">Sign out</button></div>
+  </section>`;
+  if (ROLE === 'Owner' || NAV_OWNER) h += `<section class="card setcard"><div class="setrow"><div class="setl"><b>App settings</b><small>Owners: scoring, operations rules, start times, alerts, sign-in and PINs, connections, data.</small></div><button class="sbtn fill" data-act="settings">Open</button></div></section>`;
+  h += `</div>`;
+  app.innerHTML = h;
+}
+async function myCall(fn, args, btn, after) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await callT(fn, 25000, PIN, ...args);
+    if (btn) btn.disabled = false;
+    if (!r.ok) {
+      toast(r.message || 'Couldn’t save', true);
+      const f = r.field && ({ phone: '#mePhone', email: '#meEmail', cur: '#mePinCur', new: '#mePinNew' })[r.field];
+      if (f && $(f)) $(f).focus();
+      return null;
+    }
+    if (r.me) { MY = r.me; save('twMe2', MY); }
+    if (after) after(r);
+    toast(r.message || 'Saved');
+    if (VIEW === 'me') renderMe();
+    return r;
+  } catch (e) { if (btn) btn.disabled = false; if (isNetErr(e)) toast('No signal. Try again when you have signal.', true); else handleErr(e); return null; }
+}
+function myProfile(f, btn) {
+  const p = f === 'phone' ? { phone: ($('#mePhone').value || '').trim() } : { email: ($('#meEmail').value || '').trim() };
+  myCall('saveMyProfile', [p], btn);
+}
+/* A new sign-in after a PIN change or "sign out others": keep this phone signed in. */
+function myNewToken(r) {
+  if (!r || !r.token) return;
+  PIN = r.token;
+  try { localStorage.setItem('twCrewPin', PIN); localStorage.setItem('twRenewAt', String(Date.now())); if (r.keep != null) localStorage.setItem('twKept', r.keep ? '1' : '0'); } catch (e) {}
+  if (MGR_PIN) { MGR_PIN = PIN; try { localStorage.setItem('twMgrPin', PIN); } catch (e) {} }
+  hostKeep();
+}
+function myPinSave(btn) {
+  const cur = (($('#mePinCur') || {}).value || '').trim(), a = ($('#mePinNew').value || '').trim(), b = ($('#mePinNew2').value || '').trim();
+  if (!/^\d{6}$/.test(a)) { toast('Your new PIN needs to be 6 digits.', true); $('#mePinNew').focus(); return; }
+  if (a !== b) { toast('The two new PINs don’t match.', true); $('#mePinNew2').focus(); return; }
+  myCall('changeMyPin', [cur, a], btn, (r) => { myNewToken(r); MY_PIN = false; });
+}
+async function myOthers(btn) {
+  if (!(await ask('Sign out on other phones?', 'Every other phone signed in as you will need to sign in again. This phone stays signed in.', 'Sign out others'))) return;
+  myCall('signOutMyOtherPhones', [], btn, (r) => myNewToken(r));
+}
+function myNotify(el) {
+  const k = el.dataset.k, v = el.getAttribute('aria-checked') !== 'true';
+  el.setAttribute('aria-checked', v ? 'true' : 'false');
+  myCall('saveMyNotify', [k, v], el).then((r) => { if (!r) el.setAttribute('aria-checked', v ? 'false' : 'true'); });
+}
+
+/* ---------- Employee profiles: tap a name to open it; on a computer, hover a name for a preview ---------- */
+let PROF = null, PROF_NAME = '', PROF_FROM = null;
+const PROF_CACHE = {};
+function canProfile(n) { return !!n && (can('profiles') || (ME_SIGNED && n === ME)); }
+/** A person's name that opens their profile (plain text for people who can't open it). */
+function pname(n) {
+  n = String(n || '').trim();
+  if (!n) return '';
+  if (!canProfile(n)) return esc(n);
+  return `<span class="pname" role="link" tabindex="0" data-act="profile" data-n="${esc(n)}">${esc(n)}</span>`;
+}
+/** A list of names, each one a profile link. */
+function pnames(list, sep) { return (list || []).map(pname).join(sep == null ? ' · ' : sep); }
+function profInit(n) { const w = String(n).trim().split(/\s+/); return (w.length > 1 ? w[0][0] + w[1][0] : String(n).trim().slice(0, 2)).toUpperCase(); }
+function profTok() { return MGR_PIN || PIN; }
+async function profFetch(n, fresh) {
+  const c = PROF_CACHE[n];
+  if (!fresh && c && Date.now() - c.t < 180000) return c.d;
+  const d = await callT('getEmployeeProfile', 45000, profTok(), n);
+  PROF_CACHE[n] = { t: Date.now(), d };
+  return d;
+}
+function profBackLabel() {
+  const v = PROF_FROM && PROF_FROM.view;
+  const lbl = { list: 'Today', scores: 'Scores', manager: 'Operations', mgrrep: 'Job report', me: 'My settings', calendar: 'Calendar', mgrpart: 'Job participation', mgrreview: 'Review', mgrcrewp: 'Crew' }[v] || 'Back';
+  const bl = $('#backLbl'); if (bl) bl.textContent = lbl;
+}
+function profBack() {
+  const F = PROF_FROM || {}, v = F.view;
+  PROF_FROM = null;
+  if (v === 'scores') loadScores(true);
+  else if (v === 'manager') loadManager(true);
+  else if (v === 'mgrrep') loadReportDetail(F.repKey, F.repFrom);
+  else if (v === 'mgrpart') loadPartWeek();
+  else if (v === 'mgrreview') loadReview();
+  else if (v === 'mgrcrewp' && typeof loadCrewPerson === 'function') loadCrewPerson(F.crewKey);
+  else if (v === 'me') loadMe();
+  else if (v === 'calendar') loadCalendar();
+  else loadJobs();
+}
+async function loadProfile(n, fresh) {
+  profHide(true);
+  if (n) PROF_NAME = n;
+  if (VIEW !== 'profile' && !PROF_FROM) PROF_FROM = VIEW === 'mgrrep' ? { view: VIEW, repKey: REP_KEY, repFrom: REP_FROM } : VIEW === 'mgrcrewp' ? { view: VIEW, crewKey: CRP_KEY } : { view: VIEW };
+  VIEW = 'profile';
+  setChrome('profile', 'Profile');
+  profBackLabel();
+  const c = PROF_CACHE[PROF_NAME];
+  if (c && !fresh) { PROF = c.d; renderProfile(); } else loading('Opening ' + PROF_NAME + '’s profile…', 'scores');
+  try {
+    const d = await profFetch(PROF_NAME, true);
+    if (VIEW !== 'profile') return;
+    if (d.missing) { toast(d.message || 'No profile for that name.', true); profBack(); return; }
+    PROF = d; renderProfile();
+  } catch (e) {
+    if (VIEW !== 'profile') return;
+    if (/MANAGER/.test((e && e.message) || '')) { toast('You can open your own profile. Other people’s are for supervisors and managers.', true); profBack(); return; }
+    handleErr(e);
+  }
+}
+function profTile(label, big, sub, cls, ic) {
+  return `<div class="ptile ${cls || ''}"><span class="ptl">${ic ? icon(ic) : ''}${esc(label)}</span><b>${big}</b><small>${sub || ''}</small></div>`;
+}
+function profStatCls(rate) { return rate == null ? '' : rate >= 95 ? 'ok' : rate >= 85 ? 'warn' : 'bad'; }
+function profHeadHtml(P, compact) {
+  const c = truckColor(P.name);
+  const chips = [P.position, P.team].filter(Boolean).map((x) => `<span class="pchip">${esc(x)}</span>`).join('') + (P.active ? '' : '<span class="pchip off">Not active</span>');
+  return `<div class="phead${compact ? ' sm' : ''}"><div class="pav" style="background:${hexA(c, 0.16)};color:${c}">${esc(profInit(P.name))}</div>
+    <div class="pid"><div class="pnm">${esc(P.name)}${P.self ? '<span class="you">You</span>' : ''}</div><div class="pchips">${chips}</div>
+    ${P.phone ? `<div class="pphone">${icon('phone')}<span>${esc(P.phone)}</span></div>` : ''}</div></div>`;
+}
+function profTilesHtml(P) {
+  const S = P.score || {}, O = (P.onTime && P.onTime.last30) || {}, K = P.streaks || {};
+  const score = S.score == null ? '–' : String(S.score);
+  const scoreSub = S.score == null ? 'No score yet this month' : S.ranked ? `#${S.rank} of ${S.of} · ${esc(S.month || '')}` : `New · ${S.days} of ${S.minDays} days to rank`;
+  const scoreCls = S.score == null ? '' : S.score >= 96 ? 'ok' : S.score >= 90 ? 'warn' : 'bad';
+  const ot = O.rate == null ? '–' : `${Math.round(O.rate)}%`;
+  const otSub = O.days ? `Last 30 days · ${O.late + O.grace} late${O.missed ? ` · ${O.missed} missed` : ''}` : 'No clock-ins in 30 days';
+  return `<div class="ptiles">
+    ${profTile('Score', score, scoreSub, scoreCls, 'trophy')}
+    ${profTile('On time', ot, otSub, profStatCls(O.rate), 'clock')}
+    ${profTile('On-time streak', `${(K.onTime && K.onTime.cur) || 0}<i> days</i>`, `Best ${(K.onTime && K.onTime.best) || 0} in 90 days`, (K.onTime && K.onTime.cur) >= 10 ? 'ok' : '', 'bolt')}
+    ${profTile('Clean jobs', `${(K.clean && K.clean.cur) || 0}<i> in a row</i>`, `Best ${(K.clean && K.clean.best) || 0} · no runback, delay or damage`, (K.clean && K.clean.cur) >= 10 ? 'ok' : '', 'star')}
+  </div>`;
+}
+function renderProfile() {
+  const P = PROF;
+  VIEW = 'profile';
+  setChrome('profile', 'Profile');
+  profBackLabel();
+  const S = P.score || {}, O = P.onTime || { recent: [] }, K = P.streaks || {};
+  const contact = P.phone ? `<div class="pact"><a class="sbtn fill" href="tel:${esc(P.tel)}">${icon('phone')}Call</a><a class="sbtn" href="sms:${esc(P.tel)}">Text</a>${P.email && P.full ? `<a class="sbtn" href="mailto:${esc(P.email)}">Email</a>` : ''}</div>` : `<p class="muted pnone">No phone number on file. Add it in the Accounts tab${P.self ? ' or under My info in Settings' : ''}.</p>`;
+  let h = `<div class="prof"><section class="card phero">${profHeadHtml(P)}${contact}
+      <div class="pmeta">${esc([K.days ? `${K.days} ${K.days === 1 ? 'day' : 'days'} worked this month` : '', K.jobs ? `${K.jobs} jobs` : '', P.lastSeen ? 'last signed in ' + P.lastSeen : ''].filter(Boolean).join(' · '))}</div></section>
+    ${profTilesHtml(P)}<div class="pgrid"><div class="pcol">`;
+  // Schedule and start times
+  h += P.start ? pstSectionHtml(P) : `<section class="card psec"><div class="psech"><h3>Coming up</h3><small>Next 7 days</small></div>
+    ${P.upcoming && P.upcoming.length ? P.upcoming.map((u) => `<div class="prow"><div class="pdate"><b>${esc(u.label.split(' ')[0])}</b><small>${esc(u.label.split(' ')[1] || '')}</small></div><div class="grow"><div><b style="color:${truckColor(u.vehicle)}">${esc(u.vehicle)}</b>${u.start ? ` · starts ${esc(u.start)}` : ''}</div><small>${esc(u.jobs + (u.jobs === 1 ? ' job' : ' jobs') + (u.first ? ' · ' + u.first : '') + (u.with ? ' · with ' + u.with : ''))}</small></div></div>`).join('') : '<p class="muted" style="margin:0">Not on the schedule in the next 7 days.</p>'}</section>`;
+  // Score breakdown
+  if (S.metrics && S.metrics.length) {
+    h += `<section class="card psec"><div class="psech"><h3>Score this month</h3>${S.bonus != null && P.full && S.ranked ? `<span class="tag${S.bonus ? ' ok' : ''}">${S.bonus ? '$' + S.bonus + ' tier' : 'Below bonus'}</span>` : ''}</div>
+      ${S.metrics.map((m) => { const pct = m.max ? Math.round((m.earned || 0) / m.max * 100) : 0; return `<div class="pbar"><div class="pbl"><span>${esc(m.label)}</span><small>${m.done} of ${m.of}</small></div><div class="pbt"><span class="${pct >= 96 ? 'ok' : pct >= 90 ? 'warn' : 'bad'}" style="width:${pct}%"></span></div><b>${m.earned == null ? '–' : Math.round(m.earned * 10) / 10}<small>/${Math.round(m.max * 10) / 10}</small></b></div>`; }).join('')}
+      ${S.attention && S.attention.length ? `<p class="pnote">${icon('alert')}Needs attention: ${esc(S.attention.join(', '))}</p>` : ''}</section>`;
+  }
+  h += `</div><div class="pcol">`;
+  // Clock-ins
+  const L90 = O.last90 || {};
+  h += `<section class="card psec"><div class="psech"><h3>Clock-ins</h3><small>${L90.days ? `${L90.on} of ${L90.days} on time in 90 days` : 'From Homebase'}</small></div>
+    ${O.recent && O.recent.length ? `<table class="reptab ptab"><thead><tr><th>Day</th><th>Start</th><th>Clocked in</th><th></th></tr></thead><tbody>${O.recent.map((a) => `<tr><td>${esc(a.label)}</td><td class="t">${esc(a.expected || '–')}</td><td class="t"><b>${esc(a.clockIn || '–')}</b></td><td><span class="tag${/^on time/i.test(a.status) ? ' ok' : /late|missed/i.test(a.status) ? ' bad' : ''}">${esc(a.status === 'Late' && a.late ? 'Late ' + a.late + ' min' : a.status || '–')}</span></td></tr>`).join('')}</tbody></table>` : '<p class="muted" style="margin:0">No clock-ins on record yet.</p>'}</section>`;
+  // Recent jobs
+  const canRep = can('review') || can('participation') || can('runbacks');
+  h += `<section class="card psec"><div class="psech"><h3>Recent jobs</h3><small>${P.totals ? `${P.totals.jobs} since ${esc(P.totals.since)}${P.totals.flagged ? ` · ${P.totals.flagged} with a problem` : ''}` : ''}</small></div>
+    ${P.recentJobs && P.recentJobs.length ? P.recentJobs.map((j) => {
+      const tags = j.flags.length ? j.flags.map((f) => `<span class="tag ${f === 'Delay' ? 'warn' : 'bad'}">${esc(f)}</span>`).join('') : j.reported ? '<span class="tag ok">Clean</span>' : '<span class="tag">No report</span>';
+      const inner = `<div class="pdate"><b>${esc(j.label.split(' ')[0])}</b><small>${esc(j.label.split(' ')[1] || '')}</small></div><div class="grow"><div class="pjn">${esc(j.job || 'Job')}</div><small>${esc([j.vehicle, j.kind === 'PU' ? 'Pickup' : 'Delivery', j.contract ? '#' + j.contract : ''].filter(Boolean).join(' · '))}</small></div><div class="ptags">${tags}</div>`;
+      return canRep && MGR_PIN ? `<button class="prow pbtn" data-act="profjob" data-key="${esc(j.key)}">${inner}${icon('chevR', 'chev')}</button>` : `<div class="prow">${inner}</div>`;
+    }).join('') : '<p class="muted" style="margin:0">No jobs in the last 90 days.</p>'}</section>`;
+  h += `</div></div><p class="muted pfoot">Updated ${esc(P.builtAt || '')} · scores match the Scores tab · clock-ins come from Homebase</p></div>`;
+  app.innerHTML = h;
+  window.scrollTo(0, 0);
+}
+
+/* Hover preview (computers only): a small card after a short pause over a name. */
+let PCARD_T = 0, PCARD_HIDE = 0, PCARD_FOR = null;
+const PCARD_OK = window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+function profCardEl() {
+  let el = document.getElementById('pcard');
+  if (!el) {
+    el = document.createElement('div'); el.id = 'pcard'; el.className = 'pcard'; el.setAttribute('role', 'tooltip'); el.hidden = true;
+    el.addEventListener('mouseenter', () => clearTimeout(PCARD_HIDE));
+    el.addEventListener('mouseleave', () => profHide());
+    document.body.appendChild(el);
+  }
+  return el;
+}
+function profPlace(el, anchor) {
+  const r = anchor.getBoundingClientRect();
+  const w = el.offsetWidth || 320, h = el.offsetHeight || 220;
+  let x = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
+  let y = r.bottom + 8;
+  if (y + h > window.innerHeight - 8) y = Math.max(8, r.top - h - 8);
+  el.style.left = x + 'px'; el.style.top = y + 'px';
+}
+function profCardHtml(P) {
+  const nx = (P.upcoming || [])[0];
+  return `${profHeadHtml(P, true)}${profTilesHtml(P)}
+    ${nx ? `<div class="pcnext">${icon('calendar')}<span>Next: <b>${esc(nx.label)}</b> · ${esc(nx.vehicle)}${nx.start ? ' · ' + esc(nx.start) : ''}</span></div>` : ''}
+    <div class="pchint">Click the name for the full profile</div>`;
+}
+async function profShow(anchor) {
+  const n = anchor.dataset.n;
+  const el = profCardEl();
+  PCARD_FOR = anchor;
+  const c = PROF_CACHE[n];
+  el.innerHTML = c ? profCardHtml(c.d) : `${profHeadHtml({ name: n, active: true }, true)}<div class="pcload"><span></span><span></span><span></span><span></span></div>`;
+  el.hidden = false;
+  requestAnimationFrame(() => { profPlace(el, anchor); el.classList.add('on'); });
+  if (c && Date.now() - c.t < 180000) return;
+  try {
+    const d = await profFetch(n);
+    if (PCARD_FOR !== anchor || el.hidden) return;
+    if (d.missing) { el.innerHTML = `${profHeadHtml({ name: n, active: true }, true)}<p class="muted" style="margin:8px 0 0">Not on the Crew Roster.</p>`; return; }
+    el.innerHTML = profCardHtml(d);
+    profPlace(el, anchor);
+  } catch (e) { if (PCARD_FOR === anchor) el.innerHTML = `${profHeadHtml({ name: n, active: true }, true)}<p class="muted" style="margin:8px 0 0">Couldn’t load the preview.</p>`; }
+}
+function profHide(now) {
+  clearTimeout(PCARD_T);
+  clearTimeout(PCARD_HIDE);
+  const go = () => { const el = document.getElementById('pcard'); if (el) { el.classList.remove('on'); el.hidden = true; } PCARD_FOR = null; };
+  if (now) go(); else PCARD_HIDE = setTimeout(go, 180);
+}
+if (PCARD_OK) {
+  document.addEventListener('mouseover', (e) => {
+    const a = e.target.closest && e.target.closest('.pname');
+    if (!a) return;
+    clearTimeout(PCARD_HIDE);
+    if (PCARD_FOR === a) return;
+    clearTimeout(PCARD_T);
+    PCARD_T = setTimeout(() => profShow(a), 350);
+  });
+  document.addEventListener('mouseout', (e) => {
+    const a = e.target.closest && e.target.closest('.pname');
+    if (!a || (e.relatedTarget && a.contains(e.relatedTarget))) return;
+    clearTimeout(PCARD_T);
+    if (PCARD_FOR) profHide();
+  });
+  window.addEventListener('scroll', () => { if (PCARD_FOR) profHide(true); }, { passive: true });
+}
+/* A name inside a row that opens something else (a summary, a truck row) opens the profile instead. */
+document.addEventListener('click', (e) => { if (e.target.closest && e.target.closest('.pname')) e.preventDefault(); }, true);
+document.addEventListener('keydown', (e) => {
+  if ((e.key === 'Enter' || e.key === ' ') && e.target && e.target.classList && e.target.classList.contains('pname')) { e.preventDefault(); e.stopPropagation(); loadProfile(e.target.dataset.n); }
+}, true);
+
+
+/* ---------- Start times on the profile: an iOS-style time wheel in a sheet ---------- */
+let PST = null;
+const PST_DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const PST_DOWL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const PST_SRC = { day: 'This day only', everyone: 'Everyone that day', usual: 'Usual time', default: 'Default' };
+function pstDaysText(dows) {
+  const d = (dows || []).slice().sort().join();
+  if (d === '0,1,2,3,4,5,6') return 'Every day';
+  if (d === '1,2,3,4,5') return 'Weekdays';
+  if (d === '0,6') return 'Weekends';
+  return (dows || []).slice().sort().map((x) => PST_DOW[x]).join(', ');
+}
+function pstSectionHtml(P) {
+  const T = P.start, edit = T.canEdit;
+  const up = {};
+  (P.upcoming || []).forEach((u) => { (up[u.dateKey] = up[u.dateKey] || []).push(u); });
+  const usual = T.usual.length
+    ? T.usual.map((u, i) => `<${edit ? 'button' : 'div'} class="pusualrow"${edit ? ` data-act="pstusual" data-i="${i}"` : ''}><span class="grow"><small>${esc(u.days)}</small><b>${esc(u.time)}</b></span>${edit ? icon('chevR', 'chev') : ''}</${edit ? 'button' : 'div'}>`).join('')
+    : `<div class="pusualrow"><span class="grow"><small>Every day</small><b>${esc(T.def)}</b></span><span class="pdef">Company default</span></div>`;
+  const days = T.days.map((d) => {
+    const u = up[d.dateKey] || [];
+    const today = d === T.days[0];
+    const what = d.trucks.length ? `<b style="color:${truckColor(d.trucks[0])}">${esc(d.trucks.join(' & '))}</b>` : '<span class="muted">Not on the schedule</span>';
+    const sub = u.length ? esc(u[0].jobs + (u[0].jobs === 1 ? ' job' : ' jobs') + (u[0].with ? ' · with ' + u[0].with : '')) : today ? 'Today' : '';
+    const inner = `<div class="pdate"><b>${esc(d.label.split(' ')[0])}</b><small>${esc(d.label.split(' ')[1] || '')}</small></div>
+      <div class="grow"><div>${what}</div>${sub ? `<small>${sub}</small>` : ''}</div>
+      <span class="ptime ${d.source}"><b>${esc(d.time)}</b><small>${esc(PST_SRC[d.source] || '')}</small></span>`;
+    return edit ? `<button class="prow pbtn pday" data-act="pstday" data-k="${esc(d.dateKey)}" aria-label="${esc(d.label)} start ${esc(d.time)}, change">${inner}</button>` : `<div class="prow pday">${inner}</div>`;
+  }).join('');
+  return `<section class="card psec pstart"><div class="psech"><h3>Start times</h3><small>${edit ? 'Tap a day to change it' : 'Today and the next 7 days'}</small></div>
+    <div class="pusual"><div class="pusualh"><span>Usually starts</span>${edit ? `<button class="linkbtn" data-act="pstusual" data-i="-1">${icon('plus')}Add</button>` : ''}</div>${usual}</div>
+    ${days}</section>`;
+}
+function pstOpen(o) {
+  PST = Object.assign({ scope: 'day', dows: [] }, o);
+  const m = PST.min == null ? (PROF.start ? PROF.start.defMin : 420) : PST.min;
+  PST.h = ((Math.floor(m / 60) + 11) % 12) + 1; PST.m = m % 60; PST.ap = m >= 720 ? 1 : 0;
+  let el = document.getElementById('pstSheet');
+  if (!el) { el = document.createElement('div'); el.id = 'pstSheet'; document.body.appendChild(el); }
+  pstRender();
+  document.body.classList.add('pst-on');
+  requestAnimationFrame(() => { el.classList.add('on'); pstSetWheels(); const s = el.querySelector('.wcol'); if (s) s.focus({ preventScroll: true }); });
+}
+function pstMinutes() { return ((PST.h % 12) + (PST.ap ? 12 : 0)) * 60 + PST.m; }
+function pstLabel() { const m = pstMinutes(); const h = Math.floor(m / 60); return `${((h + 11) % 12) + 1}:${String(m % 60).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; }
+function pstRender() {
+  const el = document.getElementById('pstSheet');
+  const P = PROF, X = PST;
+  const mins = []; for (let i = 0; i < 60; i += 5) mins.push(i);
+  if (mins.indexOf(X.m) === -1) { mins.push(X.m); mins.sort((a, b) => a - b); }
+  X.mins = mins;
+  const col = (c, items, label) => `<div class="wcol" data-c="${c}" tabindex="0" role="spinbutton" aria-label="${label}"><div class="wpad"></div>${items.map((t, i) => `<div class="witem" data-i="${i}">${t}</div>`).join('')}<div class="wpad"></div></div>`;
+  const sub = X.mode === 'usual' ? (X.row ? 'Change usual time' : 'New usual time') : X.label;
+  let opts = '';
+  if (X.mode === 'day') {
+    opts = `<div class="seg pstseg"><button class="${X.scope === 'day' ? 'on' : ''}" data-act="pstscope" data-v="day">Just ${esc(X.label)}</button><button class="${X.scope === 'weekly' ? 'on' : ''}" data-act="pstscope" data-v="weekly">Every ${PST_DOWL[X.dow]}</button></div>`;
+  } else {
+    opts = `<div class="pstdows" role="group" aria-label="Days">${PST_DOW.map((d, i) => `<button class="pstdow${X.dows.indexOf(i) !== -1 ? ' on' : ''}" aria-pressed="${X.dows.indexOf(i) !== -1}" data-act="pstdow" data-d="${i}" aria-label="${PST_DOWL[i]}">${d[0]}</button>`).join('')}</div>
+      <div class="pstdowt">${X.dows.length ? esc(pstDaysText(X.dows)) : 'Pick the days this time is for'}</div>`;
+  }
+  const reset = X.mode === 'day' && X.source === 'day' ? `<button class="pstreset" data-act="pstreset">Use the usual time instead</button>`
+    : X.mode === 'usual' && X.row ? `<button class="pstreset" data-act="pstreset">Remove this usual time</button>` : '';
+  const near = X.mode === 'day' && X.trucks && X.trucks.length && X.dk <= PROF.start.days[Math.min(3, PROF.start.days.length - 1)].dateKey;
+  el.innerHTML = `<div class="pst-scrim" data-act="pstclose"></div>
+    <div class="pst-sheet" role="dialog" aria-modal="true" aria-label="Start time for ${esc(P.name)}">
+      <div class="pst-grab"></div>
+      <div class="pst-head"><button class="pst-btn" data-act="pstclose">Cancel</button><div class="pst-title"><b>${esc(P.name)}</b><small>${esc(sub)}</small></div><button class="pst-btn save" data-act="pstsave">Save</button></div>
+      <div class="pst-big" aria-live="polite">${esc(pstLabel())}</div>
+      <div class="wheel">${col('h', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 'Hour')}<div class="wsep">:</div>${col('m', mins.map((x) => String(x).padStart(2, '0')), 'Minutes')}${col('ap', ['AM', 'PM'], 'AM or PM')}<div class="wband"></div></div>
+      ${opts}
+      ${near ? `<p class="pstnote">${icon('phone')}${esc(P.name.split(' ')[0])} gets a text about the change if schedule texts are on for them.</p>` : ''}
+      ${reset}
+    </div>`;
+  el.querySelectorAll('.wcol').forEach((c) => {
+    let t = 0;
+    c.addEventListener('scroll', () => { clearTimeout(t); t = setTimeout(() => pstPick(c), 90); }, { passive: true });
+    c.addEventListener('click', (e) => { const it = e.target.closest('.witem'); if (it) c.scrollTo({ top: Number(it.dataset.i) * 40, behavior: 'smooth' }); });
+    c.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      e.preventDefault();
+      const n = c.querySelectorAll('.witem').length;
+      const i = Math.max(0, Math.min(n - 1, Math.round(c.scrollTop / 40) + (e.key === 'ArrowDown' ? 1 : -1)));
+      c.scrollTo({ top: i * 40, behavior: 'smooth' });
+    });
+  });
+}
+function pstIdx(c) { return c === 'h' ? PST.h - 1 : c === 'm' ? PST.mins.indexOf(PST.m) : PST.ap; }
+function pstSetWheels() {
+  document.querySelectorAll('#pstSheet .wcol').forEach((c) => { c.scrollTop = pstIdx(c.dataset.c) * 40; pstMark(c); });
+}
+function pstMark(c) {
+  const i = pstIdx(c.dataset.c);
+  c.querySelectorAll('.witem').forEach((x) => x.classList.toggle('on', Number(x.dataset.i) === i));
+  c.setAttribute('aria-valuetext', (c.querySelector('.witem.on') || {}).textContent || '');
+}
+function pstPick(c) {
+  const n = c.querySelectorAll('.witem').length;
+  const i = Math.max(0, Math.min(n - 1, Math.round(c.scrollTop / 40)));
+  if (c.dataset.c === 'h') PST.h = i + 1; else if (c.dataset.c === 'm') PST.m = PST.mins[i]; else PST.ap = i;
+  pstMark(c);
+  const b = document.querySelector('#pstSheet .pst-big'); if (b) b.textContent = pstLabel();
+}
+function pstClose() {
+  const el = document.getElementById('pstSheet');
+  document.body.classList.remove('pst-on');
+  if (el) { el.classList.remove('on'); setTimeout(() => { if (!el.classList.contains('on')) el.innerHTML = ''; }, 220); }
+  PST = null;
+}
+function pstAfter(r) {
+  if (!r || !r.ok) { toast((r && r.message) || 'Couldn’t save.', true); return false; }
+  PROF.start = r.start || PROF.start;
+  if (PROF_CACHE[PROF.name]) PROF_CACHE[PROF.name].d.start = PROF.start;
+  pstClose();
+  if (VIEW === 'profile') { const y = window.scrollY; renderProfile(); window.scrollTo(0, y); }
+  toast(r.message || 'Saved.');
+  return true;
+}
+async function pstSave(btn) {
+  const X = PST;
+  if (!X) return;
+  if (X.mode === 'usual' && !X.dows.length) { toast('Pick at least one day.', true); return; }
+  const p = { person: PROF.name, time: pstLabel() };
+  if (X.mode === 'usual') Object.assign(p, { kind: 'regular', dows: X.dows, row: X.row || 0 });
+  else if (X.scope === 'weekly') { const u = PROF.start.usual.find((x) => x.dows.length === 1 && x.dows[0] === X.dow); Object.assign(p, { kind: 'regular', dows: [X.dow], row: u ? u.row : 0 }); }
+  else Object.assign(p, { kind: 'day', date: X.dk });
+  btn.disabled = true; btn.textContent = 'Saving…';
+  try { if (!pstAfter(await callT('setPersonStart', 30000, profTok(), p))) { btn.disabled = false; btn.textContent = 'Save'; } }
+  catch (e) { btn.disabled = false; btn.textContent = 'Save'; handleErr(e); }
+}
+async function pstReset(btn) {
+  const X = PST;
+  if (!X) return;
+  const p = X.mode === 'usual' ? { person: PROF.name, kind: 'regular', row: X.row } : { person: PROF.name, kind: 'day', date: X.dk };
+  btn.disabled = true;
+  try { if (!pstAfter(await callT('clearPersonStart', 30000, profTok(), p))) btn.disabled = false; }
+  catch (e) { btn.disabled = false; handleErr(e); }
+}
+const PST_ACTIONS = {
+  pstday: (b) => { const d = PROF.start.days.find((x) => x.dateKey === b.dataset.k); if (d) pstOpen({ mode: 'day', dk: d.dateKey, label: d.label, dow: d.dow, min: d.min, source: d.source, trucks: d.trucks }); },
+  pstusual: (b) => { const i = Number(b.dataset.i); const u = PROF.start.usual[i]; pstOpen(u ? { mode: 'usual', row: u.row, dows: u.dows.slice(), min: u.min } : { mode: 'usual', row: 0, dows: [1, 2, 3, 4, 5], min: PROF.start.defMin }); },
+  pstscope: (b) => { PST.scope = b.dataset.v; document.querySelectorAll('#pstSheet .pstseg button').forEach((x) => x.classList.toggle('on', x.dataset.v === PST.scope)); },
+  pstdow: (b) => { const d = Number(b.dataset.d); PST.dows = PST.dows.indexOf(d) === -1 ? PST.dows.concat([d]).sort() : PST.dows.filter((x) => x !== d); b.classList.toggle('on'); b.setAttribute('aria-pressed', PST.dows.indexOf(d) !== -1); const t = document.querySelector('#pstSheet .pstdowt'); if (t) t.textContent = PST.dows.length ? pstDaysText(PST.dows) : 'Pick the days this time is for'; },
+  pstclose: () => pstClose(),
+  pstsave: (b) => { pstSave(b); },
+  pstreset: (b) => { pstReset(b); },
+};
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && PST) pstClose(); });

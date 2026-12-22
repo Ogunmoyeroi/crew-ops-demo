@@ -1,0 +1,636 @@
+/* ---------- Submit ---------- */
+function showErrs(list) {
+  const box = $('#errs');
+  box.innerHTML = list.map((e) => `• ${esc(e)}`).join('<br>');
+  if (list.length) box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function baseJob() {
+  const j = JOB.job;
+  return { dateKey: j.dateKey, contract: j.contract, jobName: j.jobName, vehicle: j.vehicle, crewText: j.crewText, team: j.team, delPu: j.delPu, address: j.address };
+}
+
+/** Second truck on a shared job: who, on-site times and a note. The other truck's report covers the rest. */
+async function submitTimesOnly() {
+  const errs = [];
+  const sh = JOB.shared || { others: [] };
+  const p = {
+    key: JOB.key, job: baseJob(), status: 'Completed', helper: true, mainTruck: sh.fullBy || (sh.others[0] || {}).vehicle || '',
+    submittedBy: $('#by').value, notes: $('#notes').value.trim(), photos: [], phoneStamps: JOB.phone || {},
+    site: { arrive: $('#siteArrive').value, leave: $('#siteLeave').value },
+  };
+  if (!p.site.arrive) errs.push('On site: enter when you arrived (tap Now if you’re there)');
+  if (!p.submittedBy) errs.push('Choose who is filling this out');
+  showErrs(errs);
+  if (errs.length) return;
+  if (!p.site.leave && !(await ask('No “left the site” time yet. Send now and tap Leaving site on the job card when you go?', '', 'Yes, send'))) return;
+  if (!sh.fullBy && !(await ask('No truck has sent the full report yet', 'Make sure the other crew sends it with the job site photos, or everyone on this job loses those points.', 'Send our times'))) return;
+  await send(p, $('#submitBtn'));
+}
+
+async function submitReport() {
+  if (!EDIT && reportMode() === 'times') return submitTimesOnly();
+  const errs = [];
+  const out = vals('outcome');
+  const p = {
+    key: JOB.key, job: baseJob(), status: 'Completed',
+    submittedBy: $('#by').value,
+    workDone: vals('work'), crewSize: one('crewSize'), conditions: vals('conditions'),
+    ranLong: one('ranLong'), outcome: out,
+    extra: { asked: one('extra'), details: ($('#extraDetails').value || '').trim() },
+    notes: $('#notes').value.trim(),
+    photos: [],
+    phoneStamps: JOB.phone || {},
+    tentQuality: vals('tentQuality'),
+    extraLeft: ($('#extraLeft') ? $('#extraLeft').value : '').trim(),
+    pickupNote: ($('#pickupNote') ? $('#pickupNote').value : '').trim(),
+  };
+  p.site = { arrive: $('#siteArrive').value, leave: $('#siteLeave').value };
+  if (JOB.hasTent && !p.tentQuality.length) errs.push('Tent condition: pick at least one');
+  if (!p.site.arrive) errs.push('On site: enter when you arrived (tap Now if you’re there)');
+  if (!p.submittedBy) errs.push('Choose who is filling this out');
+  if (!p.workDone.length) errs.push('Pick what you did');
+  if (!p.crewSize) errs.push('Pick crew size');
+  if (!p.conditions.length) errs.push('Pick site conditions');
+  if (!p.ranLong) errs.push('Pick whether the job ran long');
+  if (!out.length) errs.push('Pick whether anything went wrong');
+
+  const confirms = [];
+  if (p.site.arrive && !p.site.leave) confirms.push('No “left the site” time yet. Send now and tap Leaving site on the job card when you go?');
+  if (p.site.arrive && p.site.leave && p.site.leave < p.site.arrive) confirms.push('You left the site before you arrived. Did the job go past midnight?');
+  if (out.indexOf('Delay') !== -1) {
+    p.delay = { start: $('#delayStart').value, end: $('#delayEnd').value, reason: one('delayReason'), causedBy: one('causedBy'), crewWaiting: one('crewWaiting'), contact: $('#contact').value.trim() };
+    if (!p.delay.start || !p.delay.end) errs.push('Delay: enter when it started and ended');
+    if (!p.delay.reason) errs.push('Delay: pick what caused it');
+    if (!p.delay.causedBy) errs.push('Delay: pick who or what it was on');
+    if (!p.delay.crewWaiting) errs.push('Delay: pick how many crew were waiting');
+    if (p.delay.start && p.delay.end) {
+      if (p.delay.end < p.delay.start) confirms.push('The delay end time is earlier than the start time. Did it go past midnight?');
+      else if (diffMin(p.delay.start, p.delay.end) > 240) confirms.push(`That’s a ${fmtMin(diffMin(p.delay.start, p.delay.end))} delay. Is that right?`);
+    }
+    p.photos = p.photos.concat(PHOTOS.delay);
+  }
+  if (out.indexOf('Runback') !== -1) {
+    { const cz = one('rbCause') === 'Client' ? 'Client' : 'Tentwell';
+      p.runback = { found: $('#rbFound').value, left: $('#rbLeft').value, arrived: $('#rbArrived').value, cause: cz, reason: cz === 'Client' ? one('rbReasonC') : one('rbReason'),
+        dept: cz === 'Client' ? 'Client' : vals('rbDept').join(', '), items: $('#rbItems').value.trim(), runBy: one('rbBy'),
+        clientNote: cz === 'Client' ? ($('#rbClientNote') ? $('#rbClientNote').value.trim() : '') : '', bill: cz === 'Client' ? one('rbBill') : '', itemType: vals('rbItemType') }; }
+    if (!p.runback.found || !p.runback.arrived) errs.push('Runback: enter when the problem was found and when the runback arrived');
+    if (!p.runback.reason) errs.push('Runback: pick what happened');
+    if (!p.runback.dept) errs.push('Runback: pick the department (or Not sure)');
+    if (!p.runback.runBy) errs.push('Runback: pick who ran it');
+    if (!EDIT && !p.runback.itemType.length) errs.push('Runback: tick what kind of item it was');
+    if (p.runback.found && p.runback.arrived && p.runback.arrived < p.runback.found) confirms.push('The runback arrived before the problem was found. Is that right?');
+  }
+  if (out.indexOf('Damaged / Missing') !== -1) {
+    p.damage = { item: $('#dmgItem').value.trim(), qty: $('#dmgQty').value, type: one('dmgType'), cause: one('dmgCause') };
+    if (!p.damage.item) errs.push('Damage: enter the item');
+    if (!p.damage.type) errs.push('Damage: pick damaged or missing');
+    if (!p.damage.cause) errs.push('Damage: pick the likely cause');
+    p.photos = p.photos.concat(PHOTOS.damage);
+  }
+  const work = p.workDone;
+  const needDel = work.indexOf('Drop-off') !== -1 || work.indexOf('Setup') !== -1;
+  const needPu = work.indexOf('Pickup') !== -1 || work.indexOf('Teardown') !== -1;
+  p.photoSkip = one('photoSkip');
+  if (needDel) p.photos = p.photos.concat(PHOTOS.delivery);
+  if (needPu) p.photos = p.photos.concat(PHOTOS.pickup);
+  if (EDIT) p.managerEdit = { mpin: MGR_PIN };
+  // Shared job: the other truck's photos already cover it; extra ones are optional.
+  const teamPh = (k) => !!(JOB && JOB.shared && (JOB.shared.others || []).some((o) => o.sent === 'full' && (o[k] || 0) > 0));
+  if (!p.photoSkip && !EDIT) {
+    if (needDel && !PHOTOS.delivery.length && !teamPh('del')) errs.push('Add a delivery / setup photo (or tap “Can’t take a photo?”)');
+    if (needPu && !PHOTOS.pickup.length && !teamPh('pu')) errs.push('Add a pickup-on-arrival photo (or tap “Can’t take a photo?”)');
+  }
+  showErrs(errs);
+  if (errs.length) return;
+  for (const c of confirms) { if (!(await ask(c, '', 'Yes, that’s right'))) return; }
+  await send(p, $('#submitBtn'));
+}
+
+async function submitNotDone() {
+  const errs = [];
+  const p = { key: JOB.key, job: baseJob(), status: 'Not Completed', submittedBy: $('#by').value, notCompletedReason: one('notDone'), photos: [],
+    site: { arrive: $('#siteArrive').value, leave: $('#siteLeave').value }, phoneStamps: JOB.phone || {} };
+  if (!p.submittedBy) errs.push('Choose who is filling this out (top of the form)');
+  if (!p.notCompletedReason) errs.push('Pick why the job wasn’t done');
+  if (EDIT) p.managerEdit = { mpin: MGR_PIN };
+  showErrs(errs);
+  if (errs.length) return;
+  await send(p, $('#ndBtn'));
+}
+
+async function send(p, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Sending…';
+  try {
+    const j = JOB.job;
+    const photos = p.photos || [];
+    if (LANG === 'es') p.lang = 'es';
+    const r = await deliverWithPhotos('submitReport', p, 'Report: ' + j.jobName, photos,
+      { kind: 'report', key: JOB.key, dateKey: j.dateKey, contract: j.contract, jobName: j.jobName, vehicle: j.vehicle });
+    if (EDIT) {
+      const back = FIX_DATE || j.dateKey;
+      const toReview = EDIT.from === 'review', toDash = EDIT.from === 'dash', toMedia = EDIT.from === 'media', toJobs = EDIT.from === 'jobs', toRep = EDIT.from === 'rep';
+      EDIT = null;
+      toast(r === 'sent' ? '✓ Report updated' : 'No signal. The edit is saved on this phone and will send automatically.');
+      if (toJobs) { RETURN_TO = RETURN_TO || j.vehicle; loadJobs(r !== 'sent'); } else if (toRep) loadReportDetail(); else if (toReview) loadReview(); else if (toDash) loadManager(); else if (toMedia) loadMedia(); else loadFix(back);
+      return;
+    }
+    clearPhoneStamps(JOB.key);
+    finishDraft();
+    if (r === 'sent') toast(`✓ Report sent${photos.length ? ` · ${photos.length} ${photos.length === 1 ? 'photo' : 'photos'} uploading` : ` · ${j.jobName}`}`);
+    else if (r === 'queued') toast('No signal. Report saved on this phone and will send automatically.');
+    else toast('No signal. Report saved, but phone storage is full. Free up space so photos can be kept.');
+    RETURN_TO = JOB.job.vehicle;
+    loadJobs(r !== 'sent');
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = 'Try again';
+    const msg = (e && e.message) || String(e);
+    if (msg.indexOf('PIN') !== -1) { handleErr(e); return; }
+    showErrs([msg]);
+  }
+}
+
+function askLeave() {
+  if (EDIT) return ask('Leave without saving?', 'Your changes won’t be saved. The report stays as it was.', 'Leave', true);
+  saveDraft();
+  if (draftHasAnswers()) toast('Your answers are saved on this phone. Open it again to finish.', true);
+  DRAFT = null;
+  return Promise.resolve(true);
+}
+
+/* ---------- Events ---------- */
+/* Every button with data-act="name" runs ACTIONS[name](button). Screens and the manager code add their own. */
+const ACTIONS = {
+  pin: (el) => { submitPin(); },
+  jobs: (el) => {
+    (async () => {
+      if ((VIEW === 'form' || VIEW === 'truck') && el.classList.contains('back') && !(await askLeave())) return;
+      if (VIEW === 'corsign' && COR) { COR_SIGN = null; VIEW = 'corder'; setChrome('corder', 'Customer order'); renderCor(); return; }
+      if (VIEW === 'corder' || VIEW === 'coradd' || VIEW === 'corup') { COR = null; COR_ADD = null; COR_UP = null; loadTasks(); return; }
+      if ((VIEW === 'pullsheet' || VIEW === 'psadd' || VIEW === 'sign') && SUM_KEY) { CS = null; openJobSum(SUM_KEY); return; }
+      if (VIEW === 'sign') CS = null;
+      if (VIEW === 'jobsum') SUM_KEY = null;
+      if (VIEW === 'profile') { profBack(); return; }
+      if (VIEW === 'mgrrep') { repBack(); return; }
+      if (VIEW === 'mgrcrewp') { loadCrew(); return; }
+      if (VIEW === 'mgrmoney') { loadManager(); return; }
+      if (VIEW === 'runback' && RB && RB.source === 'Office') { loadRbReview(); return; }
+      if (VIEW === 'rbadd') { rbAddBack(); return; }
+      if (VIEW === 'mgrfix' || VIEW === 'mgrreview' || VIEW === 'mgraccounts' || VIEW === 'mgrnotdone' || VIEW === 'mgrcheckouts' || VIEW === 'mgrdamage' || VIEW === 'mgrmedia' || VIEW === 'mgrrb' || VIEW === 'mgrpart' || VIEW === 'mgrmaps' || VIEW === 'mgrcrew') { if (fixOnly()) loadJobs(); else loadManager(); return; }
+      if (EDIT) { const to = EDIT.from; EDIT = null; if (to === 'rep') loadReportDetail(); else if (to === 'review') loadReview(); else if (to === 'dash') loadManager(); else if (to === 'media') loadMedia(); else if (to === 'jobs') loadJobs(); else loadFix(FIX_DATE); return; }
+      if (!RETURN_TO && JOB && JOB.job) RETURN_TO = JOB.job.vehicle;
+      loadJobs();
+    })();
+  },
+  refresh: (el) => { RETURN_TO = null; if (VIEW === 'scores') loadScores(); else if (VIEW === 'calendar') loadCalendar(); else if (VIEW === 'manager') loadManager(false, true); else if (VIEW === 'mgrfix') loadFix(FIX_DATE); else if (VIEW === 'mgrreview') loadReview(); else if (VIEW === 'mgraccounts') loadAccounts(); else if (VIEW === 'mgrcheckouts') loadCheckouts(); else if (VIEW === 'mgrdamage') loadDamage(); else if (VIEW === 'mgrlogin') showMgrLogin(); else if (VIEW === 'mgrpart') loadPartWeek(); else if (VIEW === 'mgrrep') loadReportDetail(); else if (VIEW === 'profile') loadProfile('', true); else if (VIEW === 'mgrmaps') loadSiteMaps(); else if (VIEW === 'mgrcrew') loadCrew(true); else if (VIEW === 'mgrcrewp') loadCrewPerson(CRP_KEY, true); else if (VIEW === 'mgrassist') openAssistant(); else if (VIEW === 'mgrmoney') loadMoney(); else loadJobs(); },
+  scores: (el) => { loadScores(); },
+  manager: (el) => {
+    if (el && el.dataset && el.dataset.m && window.matchMedia('(min-width: 900px)').matches && !fixOnly()) { MGR_MODE = el.dataset.m; try { localStorage.setItem('twMgrMode', MGR_MODE); } catch (e) {} }
+    if (fixOnly()) loadFix(); else if (MGR_PIN) { if (VIEW === 'manager' && typeof MGR_LAST !== 'undefined' && MGR_LAST) { renderManager(MGR_LAST); setChrome('manager'); window.scrollTo(0, 0); } else loadManager(); } else showMgrLogin();
+  },
+  mgrpin: (el) => { submitMgrPin(); },
+  signout: (el) => { ask('Sign out?', 'The next person can sign in as themselves. Anything waiting to send stays on this phone.', 'Sign out').then((y) => { if (y) signOut(); }); },
+  pickname: (el) => { SIGN_STEP = { step: el.dataset.setup ? 'create' : 'pin', id: el.dataset.id, label: el.dataset.label }; drawSignIn(); },
+  makepin: () => { makePin(); },
+  phonego: () => { phoneGo(); },
+  phoneresend: () => { const ph = SIGN_STEP.phone; SIGN_STEP = { step: 'names', phone: ph }; drawSignIn(); const i = $('#signPhone'); if (i) { i.value = ph; phoneGo(); } },
+  signlist: () => { SIGN_STEP = { step: 'names', list: true, names: read('twSignNames', []) }; drawSignIn(); loadSignNames(); },
+  signback: (el) => { SIGN_STEP = { step: 'names' }; if (!SIGN_ACCOUNTS && PIN) { loadJobs(); return; } drawSignIn(); },
+  signmgr: (el) => { if (VIEW !== 'pin') { VIEW = 'pin'; setChrome('pin'); } SIGN_STEP = { step: 'email', email: read('twSignEmail', '') }; drawSignIn(); },
+  sendcode: (el) => { const e = $('#signEmail'); if (e) save('twSignEmail', e.value.trim()); sendCode(); },
+  checkcode: (el) => { checkCode(); },
+  mgrperiod: (el) => { if (typeof setMgrPeriod === 'function') { setMgrPeriod(el.dataset.p); return; } MGR_PERIOD = el.dataset.p; try { localStorage.setItem('twMgrPeriod', MGR_PERIOD); } catch (e) {} loadManager(); },
+  mgrmode: (el) => { MGR_MODE = el.dataset.m; try { localStorage.setItem('twMgrMode', MGR_MODE); } catch (e) {} if (typeof MGR_LAST !== 'undefined' && MGR_LAST) { renderManager(MGR_LAST); window.scrollTo(0, 0); } else loadManager(); },
+  mgrjump: (el) => { const t = document.getElementById(el.dataset.to); if (t) t.scrollIntoView({ behavior: 'smooth' }); },
+  mgrrefresh: (el) => { loadManager(false, true); },
+  fix: (el) => { loadFix(dayKeyFor(0)); },
+  fixedit: (el) => { openEdit(el.dataset.key); },
+  jobmanage: async (el) => { try { await ensureMgr(); openJobManage(el.dataset.key, el.dataset.from || ''); } catch (e) { handleErr(e); } },
+  repadd: async (el) => { try { await ensureMgr(); repAddSheet(el.dataset.key, el.dataset.kind, el.dataset.t); } catch (e) { handleErr(e); } },
+  shedit: (el) => { const c = el.closest('.veh'); RETURN_TO = c ? c.dataset.name : null; openEdit(el.dataset.key, 'jobs'); },
+  mgrnotdone: () => { renderNotDone(); },
+  ndedit: (el) => { openEdit(el.dataset.key, 'dash'); },
+  ndday: (el) => { loadFix(el.dataset.d); },
+  adjopen: (el) => { const box = document.querySelector(`.adjedit[data-i="${el.dataset.i}"]`); if (box) box.hidden = !box.hidden; },
+  adjsave: (el) => { saveAdjust(el); },
+  adjremove: (el) => { fixAction('removeScoreAdjustment', [Number(el.dataset.row)], 'Remove this adjustment?', 'The score goes back to what the crew earned for this day. The adjustment stays in the Score Adjustments tab marked Removed.', 'Remove'); },
+  review: (el) => { loadReview(); },
+  rvrange: (el) => { const r = rvRange(el.dataset.r); REVIEW_Q = r; loadReview(); },
+  rvfilter: (el) => { RV_FILTER = el.dataset.f; renderReview(); },
+  rvapprove: (el) => { approveRv([el.dataset.key], el.dataset.on !== '0', el); },
+  rvapproveall: (el) => { approveRv(reviewShown().filter((x) => !x.approved && x.status === 'Completed').map((x) => x.key), true, el); },
+  fixtimes: (el) => { const box = [...document.querySelectorAll('.timeedit')].find((b) => b.dataset.for === el.dataset.i); if (box) { box.hidden = !box.hidden; if (!box.hidden) box.querySelector('.te-a').focus(); } },
+  fixtimessave: (el) => { saveSiteTimes(el); },
+  fixts: (el) => { tsToggle(el.dataset.veh); },
+  fixtssave: (el) => { saveTsheet(el); },
+  fixswitch: (el) => { const box = [...document.querySelectorAll('.truckedit')].find((b) => b.dataset.for === el.dataset.i); if (box) box.hidden = !box.hidden; },
+  fixswitchsave: (el) => { saveSwitch(el); },
+  fixday: (el) => { loadFix(el.dataset.d); },
+  fixreport: (el) => { fixAction('resetReport', [el.dataset.key], 'Reset this report?', `${el.dataset.name}: the report sent by ${el.dataset.by || 'someone'} will be set aside (it stays in the sheet as “Reset”), and the job goes back to “Report due” so the right person can fill it out.`, 'Reset report'); },
+  fixsite: (el) => { fixAction('clearSiteTimes', [el.dataset.key], 'Clear the on-site times?', `${el.dataset.name}: the Arrived and Left site times will be cleared so the crew can tap them again.`, 'Clear times'); },
+  fixtruck: (el) => { fixAction('resetTruckSheet', [FIX_DATE, el.dataset.veh], 'Reset this time sheet?', `${el.dataset.veh}: the time sheet will be set aside (kept in the Truck Log as RESET) so the right crew can start it again.`, 'Reset time sheet'); },
+  rmode: (el) => { const m = $('#reportMode'); if (m) { m.value = el.dataset.m; applyMode(); syncSections(); progSoon(); draftSoon(); } },
+  delaytap: (el) => { delayTap(el.dataset.key, el.dataset.field, el); },
+  scorefilter: (el) => { SCORE_FILTER = el.dataset.f; const c = read(scoresKey(), null); if (c) keepScroll(true, () => renderScores(c)); },
+  scorefix: (el) => { FIX_DATE = el.dataset.date; loadFix(el.dataset.date); },
+  mgrout: (el) => { try { localStorage.removeItem('twScoresM'); } catch (e) {} if (String(PIN).indexOf('A.') === 0) { ask('Sign out?', 'You’ll need your email code to sign in again.', 'Sign out').then((y) => { if (y) signOut(); }); return; } MGR_PIN = ''; try { localStorage.removeItem('twMgrPin'); } catch (e) {} $('#mgrTab').hidden = true; setNavOwner(false); loadScores(); },
+  calendar: (el) => { loadCalendar(); },
+  calday: (el) => { OFFSET = Number(el.dataset.off); RETURN_TO = null; loadJobs(); },
+  calmode: (el) => { calMode(el.dataset.m); },
+  runback: () => { openRunback(); },
+  psopen: (el) => { openPullSheet(el.dataset.key); },
+  csopen: (el) => { openSign(el.dataset.key); },
+  csclear: () => { if (CS_PAD) { CS_PAD.g.clearRect(0, 0, CS_PAD.c.width, CS_PAD.c.height); CS_PAD.ink = 0; CS_PAD.c.parentNode.classList.remove('inked'); } },
+  cssave: (el) => { csSave(el); },
+  csabsent: () => { if (CS) { CS.absent = !CS.absent; renderSign(); window.scrollTo(0, 0); } },
+  csreason: (el) => { if (CS) { CS.reason = el.dataset.r; renderSign(); } },
+  csview: (el) => { mvPhoto(el.dataset.url, el.dataset.t); },
+  jobsum: (el) => { const c = el.closest('.veh'); RETURN_TO = c ? c.dataset.name : RETURN_TO; openJobSum(el.dataset.key); },
+  jsmap: (el) => { const j = SUM_KEY && (lcFind(SUM_KEY) || {}).j; if (j) mvSiteMap(j.contract, 'Plans · ' + (j.jobName || '#' + j.contract), Number(el.dataset.i)); },
+  psadd: (el) => { psPick(el.dataset.key || ''); },
+  pscheck: (el) => {
+    const id = el.dataset.id; const it = PS && PS.sheet && PS.sheet.cats.flatMap((c) => c.items).find((x) => x.id === id); if (!it) return;
+    if (psMine(id) > 0 || (PS.checks[id] && (PS.checks[id].ext || PS.checks[id].note))) { psSet(id, 0); return; }
+    if (psExt(id)) { toast('This line is coming as an external delivery. Tap Count to change it.'); return; }
+    if (PS.readOnly) return;
+    const left = psQty(it) - psOtherN(id); // split loads: this truck takes what's still needed
+    if (left <= 0) { toast(`All ${psQty(it)} are already on ${((PS.others || {})[id] || []).map((x) => x.truck).join(', ')}. Tap Count to add extras.`); return; }
+    psSet(id, left);
+  },
+  psview: (el) => { psViewPdf(el.dataset.file, el.dataset.t); },
+  psfilter: (el) => { PS_FILTER = el.dataset.f; renderPullSheet(); },
+  lclocked: (el) => { const f = lcFind(el.dataset.key); const left = f && f.j.ps ? f.j.ps.total - (f.j.ps.addressed || 0) : 0; toast(`Finish the pull sheet first: ${left} ${left === 1 ? 'line needs' : 'lines need'} loading, a short reason, or external delivery.`, true); if (VIEW !== 'pullsheet') openPullSheet(el.dataset.key); },
+  psshort: (el) => { psShort(el.dataset.id); },
+  pssave: (el) => { psSave(Number(el.dataset.i), el); },
+  pssaveall: () => { psSaveAll(); },
+  psaddmore: () => { psPick(PS_ADD && PS_ADD.forKey || ''); },
+  psback: () => { if (SUM_KEY) openJobSum(SUM_KEY); else if (PS_ADD && PS_ADD.forKey) openPullSheet(PS_ADD.forKey); else loadJobs(); },
+  lc: (el) => { lcTap(el); },
+  coopen: (el) => { RETURN_TO = el.dataset.veh; openCheckout(el.dataset.date, el.dataset.veh); },
+  coapprove: (el) => { approveFromStrip(el); },
+  cosend: () => { sendCheckout(); },
+  coitem: (el) => { coItem(el.dataset.i); },
+  mgrcheckouts: () => { loadCheckouts(); },
+  tasks: () => { loadTasks(); },
+  shop: () => { loadTasks(); },
+  shopview: (b) => { SHOP_VIEW = b.dataset.v === 'stage' ? 'stage' : 'pickups'; try { localStorage.setItem('twShopView', SHOP_VIEW); } catch (e) {} renderTasks(); window.scrollTo(0, 0); },
+  shopfilter: (b) => { SHOP_FILTER = b.dataset.v; renderTasks(); },
+  stagefilter: (b) => { STAGE_FILTER = b.dataset.v; renderTasks(); },
+  wtadd: () => { addTaskForm(); },
+  wtsave: () => { saveNewTask(); },
+  wtedit: (el) => { editTaskForm(el.dataset.id); },
+  wtcancel: () => { cancelTaskForm(); },
+  ppstart: (el) => { prepStart(el); },
+  ppmore: (el) => { const k = el.dataset.k; if (WT_OPEN.has(k)) WT_OPEN.delete(k); else WT_OPEN.add(k); renderTasks(); },
+  wttv: () => { tvLink(false); },
+  wttvnew: () => { tvLink(true); },
+  wttvcopy: () => { tvCopy(); },
+  vidrec: (el) => { const k = el.dataset.key; if (VUP[k] && VUP[k].err) delete VUP[k]; openVidRec(k); },
+  vidretry: (el) => { vidUpload(el.dataset.key); },
+  vidclose: () => { closeVidRec(); },
+  vidshut: () => { vidShutter(); },
+  vidagain: () => { const k = VREC && VREC.key; closeVidRec(); if (k) openVidRec(k); },
+  vidsend: () => { vidSendFromReview(); },
+  wtdo: (el) => { taskAction(el.dataset.id, el.dataset.a, el); },
+  vplay: (el) => { mvVideo(el.dataset.url, el.dataset.t); },
+  sitemap: (el) => { mvSiteMap(el.dataset.c, 'Plans · ' + (el.dataset.t || '#' + el.dataset.c)); },
+  sitemaps: async () => { await ensureMgr(); loadSiteMaps(); },
+  assistant: async () => { if (!MGR_PIN) { showMgrLogin(); return; } await ensureMgr(); openAssistant(); },
+  crewmgr: async () => { if (!MGR_PIN) { showMgrLogin(); return; } await ensureMgr(); loadCrew(); },
+  vphoto: (el) => { mvPhoto(el.dataset.url, el.dataset.t); },
+  mvclose: () => { mvClose(); },
+  opsfind: async () => { const q = (($('#opsQ') || {}).value || '').trim(); if (!q) { toast('Type a contract # or client name.', true); return; } await ensureMgr(); loadMedia(q); },
+  media: async () => { await ensureMgr(); loadMedia(''); },
+  accset: (b) => { accSet(b); },
+  accreset: () => { accReset(); },
+  rbreview: async () => { await ensureMgr(); loadRbReview('30'); },
+  profile: (el) => { PROF_FROM = null; loadProfile(el.dataset.n); },
+  profjob: async (el) => { await ensureMgr(); loadReportDetail(el.dataset.key, 'profile'); },
+  myprofile: () => { PROF_FROM = null; loadProfile(ME); },
+  partweek: async () => { await ensureMgr(); PW_F = 'all'; loadPartWeek(); },
+  rvperiod: (b) => { loadRbReview(b.dataset.p); },
+  rvsave: (b) => { rbSave(Number(b.dataset.i)); },
+  rvcancel: (b) => { const i = Number(b.dataset.i); if (RBR && RBR.list[i]) { RBR.list[i]._pick = null; const y = window.scrollY; renderRbReview(); window.scrollTo(0, y); } },
+  rvdept: (b) => { rvDept(b); },
+  mediaopen: async (el) => { await ensureMgr(); loadMedia(el.dataset.c); },
+  mediago: (el) => { const q = el.dataset.q != null ? el.dataset.q : (($('#mediaQ') || {}).value || '').trim(); loadMedia(q); },
+  hbledit: (el) => { HBL_EDIT = el.dataset.n; renderSettings(); },
+  hblsave: (el) => { hblSave(el.dataset.n, el); },
+  sfix: (el) => { const n = el.dataset.name, i = Number(el.dataset.i); SFIX = SFIX && SFIX.name === n && SFIX.i === i ? null : { name: n, i, other: false }; sadjRedraw(); },
+  sfixother: () => { SFIX.other = true; sadjRedraw(); setTimeout(() => { const i = $('#sfixWhy'); if (i) i.focus(); }, 30); },
+  sfixgo: (el) => { const w = el.dataset.why || (($('#sfixWhy') || {}).value || '').trim(); sfixSave('Give credit', w, el); },
+  sfixvoid: async (el) => { const f = sfixFind(); if (!f) return; if (await ask(`Don’t count ${fmtDayKey(f.x.d)} for ${f.p.name}?`, 'The whole day comes out of their score, as if they didn’t work it. You can undo it later.', 'Don’t count it')) sfixSave('Void day', '', el); },
+  sadjopen: (el) => { SADJ = { name: el.dataset.name, dk: dayKeyFor(0), action: 'Give credit', items: new Set(), why: '' }; SCORE_OPEN.add(el.dataset.name); sadjRedraw(); },
+  sadjclose: () => { SADJ = null; sadjRedraw(); },
+  sadjact: (el) => { sadjKeep(); SADJ.action = el.dataset.v; if (SADJ.action !== 'Give credit') SADJ.items.delete('all'); sadjRedraw(); },
+  sadjcat: (el) => { sadjKeep(); const v = el.dataset.v; if (SADJ.items.has(v)) SADJ.items.delete(v); else { if (v === 'all') SADJ.items.clear(); else SADJ.items.delete('all'); SADJ.items.add(v); } sadjRedraw(); },
+  sadjsave: (el) => { sadjSave(el); },
+  sadjundo: (el) => { sadjUndo(el.dataset.row, el); },
+  sgopen: (el) => { const n = el.dataset.name; SCORE_OPEN.add(n); const det = document.querySelector(`details.lb-det[data-name="${CSS.escape(n)}"]`); if (det) { det.open = true; det.scrollIntoView({ behavior: 'smooth', block: 'start' }); } },
+  settings: async () => { await ensureMgr(); loadSettings(); },
+  pinedit: (el) => { PIN_EDIT = el.dataset.k; renderSettings(); if (PIN_EDIT) setTimeout(() => { const i = $('#pin_' + PIN_EDIT); if (i) i.focus(); }, 30); },
+  pinsave: (el) => { savePin(el.dataset.k, el); },
+  me: () => { MY_PIN = false; loadMe(); },
+  myprofile: (el) => { myProfile(el.dataset.f, el); },
+  codeinstead: () => { codeInstead(); },
+  truckpause: (b) => { truckPause(b); },
+  pitstart: (b) => { pitStartSheet(b); },
+  vswap: (b) => { vSwapSheet(b); },
+  hophotos: (b) => { handoffPhotos(b.dataset.key); },
+  coradd: () => { corAddOpen(); },
+  corupload: () => { corUploadOpen(); },
+  coruptoggle: (b) => { corUpKeep(); const tr = COR_UP.files[+b.dataset.f].trips[+b.dataset.t]; tr.on = !tr.on; renderCorUp(); },
+  corupdrop: (b) => { corUpKeep(); COR_UP.files.splice(+b.dataset.f, 1); renderCorUp(); },
+  corupsave: (b) => { corUpSave(b); },
+  cortruck: () => { corTruck(false); },
+  jsrview: (b) => { jsRepView(b.dataset.vk, b.dataset.i); },
+  jsrdel: (b) => { jsRepDelete(b); },
+  jsrnoteedit: (b) => { SUM.noteEdit = b.dataset.vk; renderJobSum(); const t = $('#jsrNoteIn'); if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); } },
+  jsrnotecancel: () => { SUM.noteEdit = ''; renderJobSum(); },
+  jsrnotesave: (b) => { jsRepSaveNotes(b); },
+  cormove: () => { corMoveSheet(); },
+  cornoteadd: (b) => { corNoteAdd(b); },
+  cornoterm: (b) => { corNoteRemove(b.dataset.n); },
+  cortruckundo: () => { corTruck(true); },
+  corupall: (b) => { corUpKeep(); const on = b.dataset.on === '1'; COR_UP.files.forEach((f) => (f.trips || []).forEach((tr) => { tr.on = on && (!tr.state || tr.state === 'new' || tr.state === 'change'); })); renderCorUp(); },
+  cortype: (b) => { corKeep(); COR_ADD.type = b.dataset.t; renderCorAdd(); },
+  corsave: (b) => { corSave(b); },
+  coropen: (b) => { corOpen(b.dataset.id); },
+  corstep: (b) => { corStepSheet(b.dataset.k); },
+  corsign: () => { corSignOpen('sig'); },
+  corsignmode: (b) => { corSignOpen(b.dataset.m); },
+  corsignsave: (b) => { corSignSave(b); },
+  corphotos: (b) => { corPhotos(b.dataset.k); },
+  corundo: async (b) => { const k = b.dataset.k; if (!(await ask('Undo “' + COR.steps[k].label + '”?', 'Its time and name are cleared. Photos already taken stay in the job folder.', 'Undo'))) return; corSend(k, { undo: true }); },
+  corrm: async () => { if (!(await ask('Remove this order?', 'It comes off the board and the Customer Orders tab. Photos stay in Drive.', 'Remove'))) return; try { const r = await callT('removeCustomerOrder', 30000, PIN, MGR_PIN, COR.id); toast(r.message); loadTasks(); } catch (e) { handleErr(e); } },
+  daypick: (b) => { dayPickSheet(b); },
+  livemap: (b) => { liveMap(b.dataset.veh); },
+  pitend: (b) => { pitEnd(b); },
+  mkpinsave: () => { mkPinSave(); },
+  mypinopen: () => { MY_PIN = true; renderMe(); setTimeout(() => { const i = $('#mePinCur') || $('#mePinNew'); if (i) i.focus(); }, 30); },
+  mypincancel: () => { MY_PIN = false; renderMe(); },
+  mypinsave: (el) => { myPinSave(el); },
+  myothers: (el) => { myOthers(el); },
+  mynotify: (el) => { myNotify(el); },
+  pushon: (el) => { if (!MY || !MY.push) return; el.disabled = true; el.textContent = '…'; pushPost({ type: 'on', app: MY.push.app, id: MY.push.id }); setTimeout(() => { if (VIEW === 'me') renderMe(); }, 15000); },
+  pushtest: (el) => { myCall('sendTestPush', [], el, (r) => toast(r.message)); },
+  mycodeby: (el) => { myCall('saveMyNotify', ['codeBy', el.dataset.v], el); },
+  mytheme: (el) => { THEME = el.dataset.v; try { localStorage.setItem('twTheme', THEME); } catch (e) {} applyTheme(); renderMe(); },
+  mysignout: async () => { if (await ask('Sign out?', String(PIN || '').indexOf('A.') === 0 ? 'You’ll sign in again with your phone number.' : 'You’ll need the crew PIN to get back in.', 'Sign out', true)) signOut(); },
+  stedit: (el) => { ST_DAY = null; ST_BULK = null; stOpen(el.dataset.n, el.dataset.row); },
+  stbulk: () => { stBulkOpen(); },
+  stbkind: (el) => { stKeepTime(); ST_BULK.kind = el.dataset.v; renderSettings(); },
+  stpick: (el) => { stBulkPick(el.dataset.n); },
+  stball: () => { stBulkAll(true); },
+  stbnone: () => { stBulkAll(false); },
+  stbsave: (el) => { stBulkSave(el); },
+  stbclear: (el) => { stBulkClear(el); },
+  stbcancel: () => { ST_BULK = null; renderSettings(); },
+  stdow: (el) => { stDow(el.dataset.d); },
+  stset: (el) => { stSetDays(el.dataset.v); },
+  stsave: (el) => { stSave(el); },
+  stcancel: () => { ST_EDIT = null; renderSettings(); },
+  stdel: (el) => { stDel(el.dataset.n, el.dataset.row, el); },
+  stdayadd: () => { stDayOpen(0); },
+  stdayedit: (el) => { stDayOpen(el.dataset.row); },
+  stdaysave: (el) => { stDaySave(el); },
+  stdaycancel: () => { ST_DAY = null; renderSettings(); },
+  strecheck: (el) => { stRecheck(el); },
+  phopen: (el) => { phOpen(el.dataset.key, el.dataset.i); },
+  phstep: (el) => { phStep(el.dataset.d); },
+  phclose: () => { phClose(); },
+  phretry: (el) => { phWant(el.dataset.key); },
+  setsec: (el) => { SET_SEC = el.dataset.s; renderSettings(); },
+  setyes: (el) => { saveSetting(el.dataset.k, el.getAttribute('aria-checked') !== 'true', el); },
+  setsave: (el) => { const i = document.getElementById('set_' + el.dataset.k); if (i) saveSetting(el.dataset.k, i.value, el); },
+  setw: (el) => { const k = el.dataset.n; SET_W[k] = Math.max(0, Math.min(60, (SET_W[k] || 0) + Number(el.dataset.d))); renderSettings(); },
+  setwsave: (el) => { saveSetting('SCORE_WEIGHTS', Object.keys(SET_W).map((k) => k + '=' + SET_W[k]).join(', '), el); },
+  settiers: (el) => { const v = [0, 1, 2].map((i) => (($('#tmin' + i) || {}).value || '').trim() + '=' + (($('#tamt' + i) || {}).value || '').replace(/[$,\s]/g, '')).filter((x) => !/^=|=$/.test(x)).join(', '); saveSetting('BONUS_TIERS', v, el); },
+  opstruck: (el) => { OFFSET = 0; RETURN_TO = el.dataset.veh || null; loadJobs(); },
+  mgrdamage: () => { loadDamage(); },
+  dmgfilter: (el) => { DMG_FILTER = el.dataset.f; renderDamage(); },
+  dmgitem: (el) => { dmgItem(el.dataset.id); },
+  lcmode: (el) => { lcSetMode(el); },
+  rbopen: (el) => { rbOpenSaved(el.dataset.id); },
+  rbtab: (el) => { rbCollect(); RB_TAB = el.dataset.t; renderRunback(); },
+  rbcause: (el) => { rbCollect(); if (RB.cause !== el.dataset.v) { RB.cause = el.dataset.v; RB.reason = ''; RB.dept = el.dataset.v === 'Client' ? 'Client' : ''; } rbSaveDraft(); renderRunback(); },
+  rbpick: (el) => { rbPick(el.dataset.key, el.dataset.d); },
+  rbchange: () => { rbCollect(); RB.job = null; rbSaveDraft(); renderRunback(); },
+  rbfind: () => { rbFind(); },
+  rbhit: (el) => { rbHit(el.dataset.i); },
+  rbmanual: (el) => { rbManual(el.dataset.c); },
+  rbnow: (el) => { rbNow(el.dataset.f); },
+  rbtype: (el) => { rbType(el.dataset.f); },
+  rbsave: (el) => { rbSend(el); },
+  rbphjump: () => { rbPhJump(); },
+  rbaddph: (el) => { const r = rbAddFind(el.dataset.id); if (r) openRbAdd({ id: r.id, jobName: r.jobName, contract: r.contract, vehicle: r.vehicle, dateKey: r.dateKey, have: r.photos || 0, from: 'crew' }); },
+  rbaddsend: (el) => { rbAddSend(el); },
+  incam: (el) => { openCam(el.dataset.photo); },
+  camshot: () => { camShot(); },
+  camtorch: () => { camTorch(); },
+  camclose: () => { closeCam(); },
+  clset: (el) => { if (typeof clientsSet === 'function') clientsSet(el.dataset.k, el.dataset.v); },
+  calgo: (el) => { calGo(Number(el.dataset.dir)); },
+  calpick: (el) => { calMode('week', el.dataset.k); },
+  calpickm: (el) => { calMode('month', el.dataset.k); },
+  onlyme: (el) => {
+    ONLY_ME = el.dataset.v === '1';
+    try { localStorage.setItem('twOnlyMe', ONLY_ME ? '1' : '0'); } catch (e) {}
+    if (CAL) renderCalendar(false);
+  },
+  home: (el) => {
+    if (!PIN) return;
+    (async () => {
+      if ((VIEW === 'form' || VIEW === 'truck') && !(await askLeave())) return;
+      OFFSET = 0;
+      RETURN_TO = null;
+      loadJobs();
+    })();
+  },
+  theme: (el) => { cycleTheme(); },
+  lang: () => { setLang(LANG === 'es' ? 'en' : 'es'); toast(LANG === 'es' ? 'Español activado. Lo que escribas se guarda tal cual y se traduce al inglés para la oficina.' : 'English is on.', true); },
+  day: (el) => { OFFSET = Number(el.dataset.off); RETURN_TO = null; loadJobs(); },
+  dayshift: (el) => { OFFSET = Math.max(-pastDays(), OFFSET + Number(el.dataset.d || 0)); RETURN_TO = null; loadJobs(); },
+  pick: (el) => {
+    TRUCK_FILTER = el.dataset.veh || '';
+    try { localStorage.setItem('twTruck', TRUCK_FILTER); } catch (e) {}
+    if (LAST_DATA) renderJobs(LAST_DATA);
+  },
+  job: (el) => { const c = el.closest('.veh'); RETURN_TO = c ? c.dataset.name : null; openJob(el.dataset.key); },
+  now: (el) => { stampNow(el.dataset.field, el); },
+  nextstep: (el) => { goNextStep(); },
+  draftreset: (el) => {
+    (async () => {
+      if (!DRAFT || !(await ask('Start this over?', 'This clears the answers and photos saved on this phone. Nothing that was already sent changes.', 'Start over', true))) return;
+      const again = DRAFT.rerender;
+      finishDraft();
+      again();
+      window.scrollTo(0, 0);
+    })();
+  },
+  site: (el) => { siteTap(el.dataset.key, el.dataset.field, el); },
+  siteundo: (el) => { siteUndo(el.dataset.key, el); },
+  submit: (el) => { submitReport(); },
+  notdone: (el) => { const w = $('#ndWrap'); w.hidden = !w.hidden; if (!w.hidden) w.scrollIntoView({ behavior: 'smooth' }); },
+  'submit-notdone': (el) => { submitNotDone(); },
+  truck: (el) => { RETURN_TO = el.dataset.veh; openTruck(el.dataset.date, el.dataset.veh); },
+  'save-truck': (el) => { saveTruck(); },
+  flush: (el) => { flushOutbox(); },
+  unphoto: (el) => { PHOTOS[el.dataset.tag].splice(Number(el.dataset.i), 1); renderThumbs(el.dataset.tag); },
+  skipphoto: (el) => { const w = $('#skipWrap'); w.hidden = !w.hidden; },
+  skiptruck: (el) => { const w = $('#truckSkipWrap'); w.hidden = !w.hidden; },
+  drop: (el) => {
+    const id = el.dataset.id;
+    ask('Remove this saved item?', 'It will not be sent.', 'Remove', true).then((yes) => {
+      if (!yes) return;
+      const gone = outbox().find((x) => x.id === id);
+      if (gone && gone.payload.photoRef) idbDel(gone.payload.photoRef);
+      save(OUTBOX_KEY, outbox().filter((x) => x.id !== id));
+      updateBanner();
+      if (VIEW === 'list') loadJobs(true);
+    });
+  },
+};
+Object.assign(ACTIONS, PST_ACTIONS);
+document.addEventListener('click', (e) => {
+  const chip = e.target.closest('.chip');
+  if (chip) { onChip(chip); return; }
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  const fn = ACTIONS[el.dataset.act];
+  if (fn) fn(el);
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || !e.target) return;
+  if (e.target.id === 'mediaQ') { e.preventDefault(); loadMedia(e.target.value.trim()); }
+  if (e.target.id === 'opsQ' && e.target.value.trim()) { e.preventDefault(); ensureMgr().then(() => loadMedia(e.target.value.trim())); }
+});
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'stFind') { stKeepTime(); ST_FIND = e.target.value; renderSettings(); const f = $('#stFind'); if (f) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); } return; }
+  if (e.target.id === 'nameFind') {
+    const q = e.target.value.trim().toLowerCase();
+    SIGN_STEP.q = e.target.value;
+    document.querySelectorAll('.namebtn').forEach((b) => { b.hidden = !!q && b.textContent.toLowerCase().indexOf(q) === -1; });
+  }
+  if (e.target.id === 'pin' && SIGN_ACCOUNTS && SIGN_STEP.step === 'pin' && /^\d{6}$/.test(e.target.value)) submitPin();
+  if (e.target.id === 'signCode' && /^\d{6}$/.test(e.target.value)) checkCode();
+  if (e.target.dataset && e.target.dataset.time) { setNote(e.target.id); updateCalc(); updateTruckCalc(); }
+  if (e.target.dataset && e.target.dataset.miles) updateTruckCalc();
+});
+document.addEventListener('change', (e) => {
+  if (e.target.classList && e.target.classList.contains('rbsel')) { rbSelChanged(e.target); return; }
+  if (e.target.id === 'meSel') {
+    ME = e.target.value;
+    try { localStorage.setItem('twMe', ME); } catch (err) {}
+    if (CAL) renderCalendar(false);
+    return;
+  }
+  if (e.target.dataset && e.target.dataset.photo) onPhotos(e.target);
+  if (e.target.dataset && e.target.dataset.video) onVideoFile(e.target);
+  if ((e.target.id === 'mYear' || e.target.id === 'mMonth') && typeof mgrPick === 'function') mgrPick(e.target.id, e.target.value);
+});
+document.addEventListener('change', (e) => {
+  if (e.target && e.target.id === 'fixDate' && e.target.value) loadFix(e.target.value);
+  if (e.target && (e.target.id === 'rvFrom' || e.target.id === 'rvTo')) {
+    const f = $('#rvFrom').value, t = $('#rvTo').value;
+    if (f && t) { REVIEW_Q = { from: f, to: t, key: 'custom' }; loadReview(); }
+  }
+  if (e.target && e.target.id === 'rvTruck') { RV_TRUCK = e.target.value; renderReview(); }
+  if (e.target && e.target.classList && e.target.classList.contains('te-truck')) {
+    const other = e.target.parentElement.querySelector('.te-other');
+    if (other) { other.hidden = e.target.value !== '__other'; if (!other.hidden) other.focus(); }
+  }
+});
+document.addEventListener('toggle', (e) => {
+  const el = e.target;
+  if (!el || !el.classList) return;
+  const k = el.classList.contains('donejob') ? el.dataset.key : el.classList.contains('vehdone') ? 'V|' + el.dataset.veh : '';
+  if (!k) return;
+  if (el.open) OPEN_DONE.add(k); else OPEN_DONE.delete(k);
+}, true);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.id === 'pin') submitPin();
+  if (e.key === 'Enter' && e.target.id === 'newPin2') makePin();
+  if (e.key === 'Enter' && e.target.id === 'signEmail') { save('twSignEmail', e.target.value.trim()); sendCode(); }
+  if (e.key === 'Enter' && e.target.id === 'signCode') checkCode();
+  if (e.key === 'Enter' && e.target.id === 'signPhone') phoneGo();
+  if (e.key === 'Enter' && e.target.id === 'mgrpin') submitMgrPin();
+});
+
+window.addEventListener('online', () => { updateBanner(); flushOutbox(); if (canAutoRefresh()) refreshView(true); });
+window.addEventListener('offline', () => updateBanner());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  flushOutbox();
+  tickUpd();
+  if (canAutoRefresh()) {
+    if (Date.now() - LAST_LOAD > 120000) refreshView(true);
+    else checkForUpdates();
+  }
+});
+setInterval(checkForUpdates, 60000);
+setInterval(tickUpd, 30000);
+setInterval(() => { if (outbox().some((x) => !x.error)) flushOutbox(); }, 30000);
+
+$('#backIc').innerHTML = icon('chevL');
+$('#refreshBtn').innerHTML = icon('refresh');
+document.querySelectorAll('[data-ic]').forEach((el) => { el.outerHTML = el.dataset.ic === 'spade' ? TW_MARK : icon(el.dataset.ic); });
+applyTheme();
+if (MGR_PIN) $('#mgrTab').hidden = false;
+updateNav();
+applyRole();
+setTimeout(refreshRole, 4000);
+updateBanner();
+/* ---------- Opening the app ----------
+ * The logo screen stays up until the first real screen is drawn, then fades. With no saved sign-in, the sign-in form
+ * waits until the app has checked again (on iPhone the saved sign-in can take a moment to be readable) and knows which
+ * kind of sign-in Tentwell uses, so nobody sees the wrong form flash up.
+ */
+function bootDone() {
+  const b = document.getElementById('boot');
+  if (!b || b.classList.contains('gone')) return;
+  b.classList.add('gone');
+  setTimeout(() => b.remove(), 400);
+}
+new MutationObserver((m, o) => { if (app.childElementCount) { o.disconnect(); setTimeout(bootDone, 80); } }).observe(app, { childList: true });
+setTimeout(bootDone, 10000);
+function bootSaved() {
+  try {
+    const t = localStorage.getItem('twCrewPin') || '';
+    if (!t) return false;
+    PIN = t;
+    ROLE = localStorage.getItem('twRole') || ROLE;
+    SIGNED = localStorage.getItem('twSigned') || SIGNED;
+    MGR_PIN = localStorage.getItem('twMgrPin') || MGR_PIN;
+    if (MGR_PIN) $('#mgrTab').hidden = false;
+    updateNav();
+    applyRole();
+    return true;
+  } catch (e) { return false; }
+}
+async function bootSignIn() {
+  const minWait = new Promise((r) => setTimeout(r, 900));
+  const fromHost = askHostKeep(2500); // a kept sign-in saved by the home-screen app
+  if (!isOffline()) {
+    let m = null;
+    try { m = await Promise.race([call('signInMode'), new Promise((r) => setTimeout(() => r(null), 3000))]); } catch (e) { m = null; }
+    if (m) {
+      SIGN_ACCOUNTS = !!m.accounts;
+      SIGN_PERSONAL = !m.accounts && !!m.personal;
+      try { localStorage.setItem('twSignMode', SIGN_ACCOUNTS ? 'accounts' : SIGN_PERSONAL ? 'personal' : 'shared'); } catch (e) {}
+    }
+  }
+  await minWait;
+  const gotHost = await fromHost;
+  // Opened signed out: note what the phone still had, so a lost sign-in can be tracked down.
+  if (!isOffline()) reportError('signin', (gotHost ? 'Signed back in from the home-screen app copy' : 'Opened signed out') + ' · storage ' + JSON.stringify(BOOT_STORE) + ' · framed ' + (window.top !== window ? 'yes' : 'no') + ' · ' + location.host);
+  if (PIN || bootSaved()) { if (!resumeAfterCamera()) loadJobs(); return; }
+  showPin();
+}
+if (PIN) { if (!resumeAfterCamera()) loadJobs(); } else bootSignIn();
+setTimeout(renewKeep, 8000); // after the first screen is up
+setTimeout(() => { if (PIN) hostKeep(); }, 4000); // phones signed in before the home-screen app kept a copy

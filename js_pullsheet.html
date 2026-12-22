@@ -1,0 +1,1002 @@
+/* ---------- Pull sheets: Goodshuffle pull sheet PDFs become item checklists for the load check ---------- */
+/*
+ * Reading: PDF.js (from cdnjs) pulls the text and where each piece sits on the page; psParse() turns that into
+ * categories and items (quantity, name, details). Child lines (the exact item picked for a generic one, shown with an
+ * arrow on the paper sheet) are kept as their own line, indented, like the paper.
+ * Checking: anyone signed in checks items off as they go on the truck. When every item is checked, the lead confirms
+ * "loaded, strapped, ready" and the job's Loaded check is saved. Taps show at once and are queued on the phone if there's
+ * no signal, then sent in order; if the server turns one down, it goes back and the phone says why.
+ */
+const PDFJS_VER = '3.11.174';
+let PDFJS = null;
+/** Loads a script from the first of these addresses that answers within `ms` (a stalled connection counts as failed).
+ *  A site that failed once is tried last after that, so a blocked site only costs the wait once. Resolves with the address used. */
+let CDN_BAD = {};
+function loadScriptFrom(urls, ms, test) {
+  const host = (u) => (u.match(/^https?:\/\/([^/]+)/) || [])[1] || u;
+  const order = urls.slice().sort((a, b) => (CDN_BAD[host(a)] ? 1 : 0) - (CDN_BAD[host(b)] ? 1 : 0));
+  return order.reduce((prev, u) => prev.catch(() => new Promise((ok, bad) => {
+    if (test && test()) { ok(u); return; }
+    const s = document.createElement('script');
+    const fail = () => { clearTimeout(timer); s.onload = s.onerror = null; CDN_BAD[host(u)] = 1; bad(new Error('offline')); };
+    const timer = setTimeout(fail, ms);
+    s.src = u;
+    s.onload = () => { clearTimeout(timer); if (!test || test()) ok(u); else fail(); };
+    s.onerror = fail;
+    document.head.appendChild(s);
+  })), Promise.reject(new Error('start')));
+}
+function withTimeout(pr, ms, msg) { return Promise.race([pr, new Promise((_, bad) => setTimeout(() => bad(new Error(msg || 'slow')), ms))]); }
+let PDFJS_LOADING = null;
+async function pdfjsLoad() {
+  if (PDFJS) return PDFJS;
+  if (PDFJS_LOADING) return PDFJS_LOADING;
+  PDFJS_LOADING = (async () => {
+    // Plain quotes on purpose: Google's page server strips anything after // inside `template strings`.
+    // Two copies of the same reader: if one site is slow or blocked on this network, the other is used.
+    const bases = ['https:' + '//cdnjs.cloudflare.com/ajax/libs/pdf.js/' + PDFJS_VER + '/', 'https:' + '//cdn.jsdelivr.net/npm/pdfjs-dist@' + PDFJS_VER + '/build/'];
+    const used = await loadScriptFrom(bases.map((b) => b + 'pdf.min.js'), 10000, () => !!window.pdfjsLib);
+    const lib = window.pdfjsLib;
+    let src = '';
+    // The worker comes from the same site the reader just loaded from.
+    for (const b of bases.slice().sort((x, y) => (used && used.indexOf(y) === 0 ? 1 : 0) - (used && used.indexOf(x) === 0 ? 1 : 0))) {
+      try {
+        // A worker from another site isn't allowed here, so it runs from a copy made on the phone.
+        const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = setTimeout(() => ctl && ctl.abort(), 15000);
+        const r = await fetch(b + 'pdf.worker.min.js', ctl ? { signal: ctl.signal } : {});
+        clearTimeout(timer);
+        if (r.ok) { src = await r.text(); if (src.length > 10000) break; }
+      } catch (e) { /* try the next copy */ }
+    }
+    lib.GlobalWorkerOptions.workerSrc = src ? URL.createObjectURL(new Blob([src], { type: 'text/javascript' })) : bases[0] + 'pdf.worker.min.js';
+    PDFJS = lib;
+    return lib;
+  })();
+  try { return await PDFJS_LOADING; } finally { PDFJS_LOADING = null; }
+}
+/** What to tell people when a file can't be read. */
+function readErrText(e, what) {
+  const m = (e && e.message) || '';
+  if (m === 'offline') return 'Couldn’t load the ' + (what || 'PDF') + ' reader. Check the internet connection (or that cdnjs.cloudflare.com and cdn.jsdelivr.net aren’t blocked), then try again.';
+  if (m === 'slow') return 'Reading this file took too long. Try again, or try a smaller file.';
+  if (/password/i.test(m)) return 'This PDF is password-protected.';
+  return 'Couldn’t read this file.';
+}
+/** PDF file → [{ w, h, items: [{ x, y, h, str }] }] with y measured from the top of the page. */
+async function pdfText(file) { return withTimeout(pdfTextRead(file), 60000, 'slow'); }
+async function pdfTextRead(file) {
+  const lib = await pdfjsLoad();
+  const doc = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()), disableFontFace: true }).promise;
+  const pages = [];
+  for (let p = 1; p <= Math.min(doc.numPages, 12); p++) {
+    const pg = await doc.getPage(p);
+    const vp = pg.getViewport({ scale: 1 });
+    const tc = await pg.getTextContent();
+    pages.push({ w: vp.width, h: vp.height, items: tc.items.filter((it) => it.str && it.str.trim()).map((it) => ({ x: it.transform[4], y: vp.height - it.transform[5], h: it.height, str: it.str })) });
+  }
+  return pages;
+}
+/** Goodshuffle "Pull Sheet" layout → { contract, title, sales, delivery, cats: [{ name, items: [{ id, qty, name, sub, attrs, notes }] }] }. */
+function psParse(pages) {
+  const all = pages.flatMap((p) => p.items.map((i) => i.str)).join('\n');
+  const num = (all.match(/Project No:\s*(\d{5,})/) || all.match(/#\s*(\d{6,})/) || [])[1] || '';
+  const first = pages[0] ? pages[0].items : [];
+  const title = first.filter((i) => i.h >= 18 && i.x < 300 && i.y < 110).sort((a, b) => a.y - b.y).map((i) => i.str.trim()).join(' ').replace(/\s*#\d+\s*$/, '').trim();
+  const sales = (all.match(/Sales Lead:\s*([^\n]+)/) || [])[1] || '';
+  const delivery = (first.filter((i) => i.x > 60 && i.x < 300 && i.y > 110 && i.y < 145).sort((a, b) => a.y - b.y).map((i) => i.str).join(' ') || '').trim();
+  const cats = [];
+  let cat = null, stop = false;
+  const ids = {};
+  pages.forEach((pg) => {
+    if (stop) return;
+    const W = pg.w || 612, H = pg.h || 792;
+    const its = pg.items.slice().sort((a, b) => a.y - b.y || a.x - b.x);
+    const end = its.find((i) => /^(Excluded Categories|CONTRACT NOTES|FULFILLMENT NOTES)$/i.test(i.str.trim()));
+    const limit = end ? end.y - 1 : H - 20;
+    if (end) stop = true;
+    const inBody = (i) => i.y < limit && i.y > 20 && i.y < H - 20;
+    // Category bars: bold name at the far left with the date at the far right on the same line.
+    const heads = its.filter((i) => inBody(i) && i.x < 40 && !/^\d+$/.test(i.str.trim()) && its.some((d) => d.x > W * 0.8 && Math.abs(d.y - i.y) < 2 && /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(d.str.trim())));
+    // Quantities: a number in the left column, with the check boxes for it at the far right.
+    const qtys = its.filter((i) => inBody(i) && i.x < 70 && /^\d+$/.test(i.str.trim()) && i.h >= 8);
+    const names = its.filter((i) => inBody(i) && i.x >= 90 && i.x < W * 0.88 && i.h >= 8.8 && i.h < 12 && i.str.trim() !== '·');
+    const bodyLines = its.filter((i) => inBody(i) && i.x >= 90 && i.x < W * 0.88 && i.h < 8.8);
+    const marks = qtys.map((q) => ({ t: 'q', y: q.y, q })).concat(heads.map((h) => ({ t: 'h', y: h.y, h }))).sort((a, b) => a.y - b.y);
+    let lastName = -1;
+    marks.forEach((m, k) => {
+      if (m.t === 'h') { cat = { name: m.h.str.trim(), items: [] }; cats.push(cat); lastName = m.y; return; }
+      if (!cat) return; // nothing counts before the first category bar (the dates at the top are numbers too)
+      const q = m.q;
+      // The item's name: the bold-size line(s) nearest above (or level with) its quantity, below the last item's name.
+      const cand = names.filter((n) => n.y > lastName + 1 && n.y <= q.y + 3);
+      if (!cand.length) return;
+      const top = cand[0].y;
+      const nameParts = cand.filter((n) => n.y - top < 24 && Math.abs(n.x - cand[0].x) < 4);
+      const nm = nameParts.map((n) => n.str.trim()).join(' ').replace(/\s+/g, ' ').replace(/\s*!!\s*$/, '').trim();
+      const nameBottom = Math.max(...nameParts.map((n) => n.y));
+      lastName = q.y + 3;
+      const next = marks[k + 1] ? marks[k + 1].y : limit;
+      const nextName = names.find((n) => n.y > q.y + 3);
+      const until = Math.min(next, nextName ? nextName.y - 1 : limit);
+      const lines = {};
+      bodyLines.filter((b) => b.y > nameBottom + 1 && b.y < until && b.str.trim() !== '·').forEach((b) => { const ky = Math.round(b.y); (lines[ky] = lines[ky] || []).push(b); });
+      const text = Object.keys(lines).sort((a, b) => a - b).map((ky) => lines[ky].sort((a, b) => a.x - b.x).map((b) => b.str.trim()).join(' '));
+      const attrs = text.length && !/^(Description|Internal Notes)/i.test(text[0]) ? text[0].replace(/\s+/g, ' ').replace(/ (Shape|Color|Length|Width|Type|Material|Size|Color Family):/g, ' · $1:').trim() : '';
+      const ni = text.findIndex((t) => /^Internal Notes:/i.test(t));
+      const notes = ni === -1 ? '' : text.slice(ni).join(' ').replace(/^Internal Notes:\s*/i, '').replace(/\s+/g, ' ').trim()
+        .replace(/([.!?])\s+/g, '$1\n').split('\n').filter((t) => !/\$\s?\d/.test(t)).join(' ').slice(0, 240).replace(/\s+\S*$/, (m) => (m.length < 20 ? '…' : m));
+      let id = nm.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'item';
+      ids[id] = (ids[id] || 0) + 1;
+      if (ids[id] > 1) id += '-' + ids[id];
+      cat.items.push({ id, qty: +q.str.trim(), name: nm, sub: cand[0].x > 132, attrs: attrs.slice(0, 160), notes });
+    });
+  });
+  return { contract: num, title, sales: sales.trim(), delivery, cats: cats.filter((c) => c.items.length) };
+}
+function psCount(sheet) { return sheet ? sheet.cats.reduce((n, c) => n + c.items.length, 0) : 0; }
+
+/* ---------- Taps queued on the phone (no signal or weak signal) ---------- */
+// [{ t: 'item'|'lc', key, id?, n?, step?, undo?, note?, at, by }] sent in order; a refused one is put back on screen.
+const PSQ_KEY = 'twPsQueue';
+function psQ() { return read(PSQ_KEY, []) || []; }
+function psQSave(q) { save(PSQ_KEY, q); }
+function psQueued(key, id) { return psQ().some((x) => x.key === key && (id == null || x.id === id)); }
+let PSQ_BUSY = false;
+async function psFlush() {
+  if (PSQ_BUSY || !PIN || isOffline()) return;
+  let q = psQ();
+  if (!q.length) return;
+  PSQ_BUSY = true;
+  const mp = typeof MGR_PIN === 'string' ? MGR_PIN : '';
+  try {
+    while (q.length) {
+      const x = q[0];
+      let r;
+      try {
+        r = x.t === 'item' ? await callT('checkPullItem', 20000, PIN, x.key, x.id, x.n, mp, x.by, x.off ? x.at : '', !!x.leave, !!x.ext, x.note || '')
+          : await callT('saveLoadCheck', 20000, PIN, x.key, x.step, !!x.undo, mp, x.by, (x.note || '') + (x.off ? (x.note ? ' · ' : '') + 'tapped ' + x.at + ' without signal' : ''));
+      } catch (e) {
+        if (isNetErr(e)) break; // still no signal: try again later
+        r = { ok: false, message: (e && e.message) || String(e) };
+      }
+      q = psQ(); q.shift(); psQSave(q);
+      if (!r || !r.ok) {
+        toast(((r && r.message) || 'A check didn’t save') + ' (that tap was put back)', true);
+        psRefreshAfterFail(x);
+      } else psAfterSave(x, r);
+    }
+  } finally { PSQ_BUSY = false; psPendingLine(); }
+}
+function psAfterSave(x, r) {
+  if (x.t === 'item' && PS && PS.key === x.key && r.check !== undefined) {
+    if (!psQueued(x.key, x.id)) { if (r.check) PS.checks[x.id] = r.check; else delete PS.checks[x.id]; }
+    if (r.others) { PS.others = PS.others || {}; if (r.others.length) PS.others[x.id] = r.others; else delete PS.others[x.id]; }
+    if (VIEW === 'pullsheet') psDrawItem(x.id);
+  }
+  if (r.lc) { const f = lcFind(x.key); if (f) { f.j.lc = r.lc; lcRedraw(f); } if (PS && PS.key === x.key) PS.lc = r.lc; }
+}
+function psRefreshAfterFail(x) {
+  if (VIEW === 'pullsheet' && PS && PS.key === x.key) openPullSheet(x.key, true);
+  else if (VIEW === 'list') loadJobs(true);
+}
+window.addEventListener('online', () => setTimeout(psFlush, 800));
+setInterval(() => { if (psQ().length && !isOffline()) psFlush(); }, 20000);
+setTimeout(psFlush, 4000);
+function psPendingLine() {
+  const el = document.getElementById('psPending');
+  if (!el) return;
+  const n = PS ? psQ().filter((x) => x.key === PS.key).length : 0;
+  el.hidden = !n;
+  el.innerHTML = n ? `${icon('clock')}<span>${n} ${n === 1 ? 'tap is' : 'taps are'} saved on this phone and will send when there’s signal.</span>` : '';
+}
+
+/* ---------- The pull sheet screen ---------- */
+let PS = null; // { key, job, contract, truck, sheet, checks, lc, weekend, by, at }
+// Only managers and owners add or replace pull sheets; crew and leads just check items off.
+// A signed-in lead's manager token doesn't make them a manager here: go by their account's position.
+const psRank = () => (SIGNED ? roleRank() : (typeof MGR_PIN === 'string' && MGR_PIN ? 3 : 0));
+const psCanEdit = () => (SIGNED ? can('pullsheets') : psRank() >= 3);
+async function openPullSheet(key, quiet) {
+  const found = lcFind(key);
+  if (!PS || PS.key !== key) PS_FILTER = 'all';
+  VIEW = 'pullsheet';
+  setChrome('pullsheet', 'Pull sheet');
+  if (!quiet || !PS || PS.key !== key) loading('Opening the pull sheet…');
+  try {
+    const r = await callT('getPullSheet', 20000, PIN, key);
+    if (VIEW !== 'pullsheet') return;
+    if (!r.ok) { toast(r.message, true); loadJobs(); return; }
+    PS = Object.assign({ checks: {}, others: {}, split: [] }, r);
+    // Taps still waiting to send stay on screen.
+    psQ().filter((x) => x.t === 'item' && x.key === key).forEach((x) => { if (x.n || x.ext || x.note) PS.checks[x.id] = { n: x.n, by: x.by, at: 'waiting', leave: !!x.leave, ext: !!x.ext, note: x.note || '' }; else delete PS.checks[x.id]; });
+    save('twPs:' + key, PS);
+    keepScroll(!!quiet, renderPullSheet);
+  } catch (e) {
+    const c = read('twPs:' + key, null);
+    if (isNetErr(e) && c) { PS = c; renderPullSheet(); toast('No signal. Showing the copy saved on this phone; checks will send when there’s signal.', true); return; }
+    if (isNetErr(e) && found && found.j.ps) { toast('No signal, and this pull sheet isn’t saved on this phone yet.', true); loadJobs(); return; }
+    handleErr(e);
+  }
+}
+/* Split loads: other trucks on the same job share this pull sheet; a line counts once the trucks together have it. */
+/* The pickup way (being tested; App settings > Pull sheets): deliveries show the pull sheet read-only, pickups check it back. */
+function psWay() { return (LAST_DATA && LAST_DATA.psMode) || 'delivery'; }
+function psPU() { return !!(PS && PS.mode === 'pickup'); }
+/** What this visit should have: the pull sheet amount, plus (at pickup) spares left on site at delivery. */
+function psQty(it) { return it.qty + ((PS && PS.bonus && PS.bonus[it.id]) || 0); }
+function psMine(id) { return PS.checks[id] ? PS.checks[id].n : 0; }
+function psOtherN(id) { return ((PS.others || {})[id] || []).reduce((a, x) => a + x.n, 0); }
+function psTot(id) { return psMine(id) + psOtherN(id); }
+/** External delivery (sub-rental, or another employee brings it), from this truck or another truck on the job. */
+function psExt(id) { const c = PS.checks[id]; if (c && c.ext) return { by: c.by, note: c.note || '' }; const o = ((PS.others || {})[id] || []).find((x) => x.ext); return o ? { by: o.by, note: o.note || '', truck: o.truck } : null; }
+function psReason(id) { const c = PS.checks[id]; if (c && !c.ext && c.note) return c.note; const o = ((PS.others || {})[id] || []).find((x) => !x.ext && x.note); return o ? o.note : ''; }
+/** Addressed = fully loaded, external delivery, or short with a reason. Loaded can't be signed until every line is. */
+function psAddressed(it) { return psTot(it.id) >= psQty(it) || !!psExt(it.id) || !!psReason(it.id); }
+const PS_REASONS = ['Not enough in stock', 'Coming on a later trip', 'Damaged / pulled from the load', 'Client changed the order'];
+const PS_REASONS_PU = ['Client kept or bought it', 'Missing at the site', 'Damaged (reported)', 'Coming on another pickup'];
+let PS_FILTER = 'all';
+function psProg() {
+  const items = PS.sheet ? PS.sheet.cats.flatMap((c) => c.items) : [];
+  const done = items.filter((it) => psTot(it.id) >= psQty(it)).length;
+  const short = items.filter((it) => psTot(it.id) > 0 && psTot(it.id) < psQty(it)).length;
+  const extra = items.filter((it) => psTot(it.id) > psQty(it)).length;
+  const mine = items.filter((it) => psMine(it.id) > 0).length;
+  const external = items.filter((it) => psExt(it.id)).length;
+  const addressed = items.filter(psAddressed).length;
+  return { total: items.length, done, short, extra, mine, external, addressed };
+}
+function psItemHtml(it) {
+  const c = PS.checks[it.id], mine = psMine(it.id), tot = psTot(it.id), oth = (PS.others || {})[it.id] || [];
+  const full = tot >= psQty(it), part = tot > 0 && !full, extra = tot > psQty(it) ? tot - psQty(it) : 0;
+  const split = PS.split && PS.split.length;
+  const wait = psQueued(PS.key, it.id);
+  const leave = (c && c.leave) || false;
+  const extraTxt = psPU() ? (psQty(it) > it.qty ? `<span class="psextra">Includes ${psQty(it) - it.qty} spares left on site</span>` : '') + (extra ? `<span class="psextra">+${extra} more than expected</span>` : '')
+    : extra ? `<span class="psextra">+${extra} extra · ${leave ? 'leaving on site as spares' : 'coming back on the truck'}</span>` : '';
+  const mineTxt = c && mine > 0 ? `<span class="psby">${wait ? icon('clock') + ' Waiting for signal · ' : full ? icon('check') + ' ' : ''}${split ? esc(PS.truck) + ': ' + mine + ' · ' : (part ? 'Short: ' + tot + ' of ' + psQty(it) + ' · ' : '')}${esc(c.by)}${c.at && c.at !== 'waiting' ? ' · ' + esc(c.at) : ''}</span>` : '';
+  const othTxt = oth.map((x) => `<span class="psoth">${icon('truck')} ${esc(x.truck)}: ${x.n}${x.by ? ' · ' + esc(x.by) : ''}</span>`).join('');
+  const ex = psExt(it.id), why = psReason(it.id);
+  const shortTxt = (split && part ? `<span class="psby short">Short: ${tot} of ${psQty(it)} on the trucks</span>` : '') +
+    (ex ? `<span class="psexttag">${icon('truck')} ${psPU() ? 'Picked up separately' : 'External delivery'}${ex.note ? ': ' + esc(ex.note) : ''} · marked by ${esc(ex.by)}${ex.truck ? ' (' + esc(ex.truck) + ')' : ''}</span>` : '') +
+    (!ex && part && why ? `<span class="psby short">${psPU() ? 'Not back' : 'Short'}: ${esc(why)}</span>` : '') +
+    (!ex && part && !why ? `<span class="psneed">Needs a reason: tap Count</span>` : '');
+  const cls = full ? ' on' : ex ? ' ext' : part ? (why ? ' part ok2' : ' part') : '';
+  return `<div class="psitem${cls}${extra ? ' extra' : ''}${it.sub ? ' sub' : ''}" data-psid="${esc(it.id)}">
+    <button class="psmain" data-act="pscheck" data-id="${esc(it.id)}" aria-pressed="${full}">
+      <span class="psbox">${full ? icon('check') : ex ? icon('truck') : part ? '–' : ''}</span>
+      <span class="psqty">${tot && tot !== psQty(it) ? `${tot}<small>/${psQty(it)}</small>` : psQty(it)}</span>
+      <span class="pstxt"><b>${esc(it.name)}</b>${it.attrs ? `<small>${esc(it.attrs)}</small>` : ''}${it.notes ? `<em>${esc(it.notes)}</em>` : ''}
+        ${mineTxt}${othTxt}${shortTxt}${extraTxt}</span>
+    </button>
+    <button class="psshort" data-act="psshort" data-id="${esc(it.id)}" aria-label="Enter a count for ${esc(it.name)}">Count</button></div>`;
+}
+function psFilterHtml() {
+  const pr = psProg();
+  const fl = [['all', `All ${pr.total}`], ['need', `Still needed ${pr.total - pr.addressed}`]].concat(PS.split && PS.split.length ? [['mine', `On ${PS.truck} ${pr.mine}`]] : []);
+  return `<div class="psfilter">${fl.map(([k, l]) => `<button class="${PS_FILTER === k ? 'on' : ''}" data-act="psfilter" data-f="${k}">${esc(l)}</button>`).join('')}</div>`;
+}
+function psShown(it) {
+  if (PS_FILTER === 'need') return !psAddressed(it);
+  if (PS_FILTER === 'mine') return psMine(it.id) > 0;
+  return true;
+}
+function psHeadHtml() {
+  const p = psProg();
+  const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
+  const ready = p.total && p.addressed === p.total;
+  return `<div class="psprog${ready ? ' ready' : ''}"><div class="psbar"><i style="width:${pct}%"></i></div>
+    <div class="psnums"><b>${psPU() ? 'Back on the truck' : 'Loaded'} ${p.done}/${p.total}</b> ${p.total === 1 ? 'line' : 'lines'}${p.short ? ` · <span class="psshortn">${p.short} short</span>` : ''}${p.extra ? ` · <span class="psextran">${p.extra} with extras</span>` : ''}${PS.split && PS.split.length ? ` · ${p.mine} on ${esc(PS.truck)}` : ''}${p.external ? ` · <span class="psextn">${p.external} external</span>` : ''}${ready ? (psPU() ? ' · everything accounted for' : ' · ready for Loaded') : ` · <span class="psleft">${p.total - p.addressed} left${psPU() ? '' : ' before Loaded'}</span>`}</div></div>`;
+}
+function renderPullSheet() {
+  if (!PS) return;
+  const f = lcFind(PS.key);
+  let h = `<div class="ltitle"><h1>${esc(PS.job || 'Pull sheet')}</h1>${psPU() ? '<div class="pstag">Pickup check</div>' : ''}<div class="lsub">${esc(PS.truck || '')}${PS.contract ? ' · #' + esc(PS.contract) : ''}</div></div>`;
+  if (PS.readOnly) {
+    if (PS.file) h += `<button class="psjob" data-act="psview" data-file="${esc(PS.file)}" data-t="Pull sheet">${icon('doc')}<span><b>Open the PDF</b><small>The pull sheet from Goodshuffle</small></span>${icon('chevR', 'chev')}</button>`;
+    else if (psCanEdit()) h += `<p class="muted pshint">This pull sheet was added before PDFs were saved. Replace it once to let crews open the PDF.</p>`;
+    h += `<div class="card pshead"><div class="psnums"><b>Pull sheet</b> · ${psCount(PS.sheet)} lines · read only</div><div class="pssrc">Items are checked off at pickup now, so everything that goes out comes back.${PS.sheet.sales ? ' Sales lead ' + esc(PS.sheet.sales) + '.' : ''}</div>${PS.sheet.delivery ? `<div class="pssrc">${esc(PS.sheet.delivery)}</div>` : ''}</div>`;
+    PS.sheet.cats.forEach((c) => {
+      h += `<div class="pscat"><span>${esc(c.name)}</span><small>${c.items.length}</small></div><div class="card pslist">${c.items.map((it) => `<div class="psitem ro${it.sub ? ' sub' : ''}"><div class="psmain"><span class="psqty">${it.qty}</span><span class="pstxt"><b>${esc(it.name)}</b>${it.attrs ? `<small>${esc(it.attrs)}</small>` : ''}${it.notes ? `<em>${esc(it.notes)}</em>` : ''}</span></div></div>`).join('')}</div>`;
+    });
+    if (f && f.j.lc) h += `<div class="card"><div class="lcrow" data-lc="${esc(PS.key)}"><div class="lch">${icon('box')}Load check${PS.weekend ? ' · weekend: Loaded is enough' : ''}</div><div class="lcbtns">${lcRowInner(f.j)}</div></div></div>`;
+    if (psCanEdit()) h += `<button class="linkbtn" data-act="psadd" data-key="${esc(PS.key)}">Replace with an updated pull sheet</button>`;
+    h += `<button class="linkbtn" data-act="jobs">← Back to jobs</button>`;
+    app.innerHTML = h;
+    return;
+  }
+  if (PS.none) {
+    h += `<div class="card center"><p class="muted">No pull sheet for this job yet.</p>${psCanEdit() ? `<button class="sbtn fill" data-act="psadd" data-key="${esc(PS.key)}">${icon('plus')} Add the pull sheet (PDF)</button><p class="muted" style="font-size:13px;margin-top:10px">Download it from Goodshuffle (Pull Sheet), then pick the PDF here.</p>` : '<p class="muted" style="font-size:14px">The office adds it from Goodshuffle.</p>'}</div>`;
+  } else {
+    h += `<div class="card pshead" id="psHead">${psHeadHtml()}<div class="pssrc">From Goodshuffle${PS.sheet.sales ? ' · sales lead ' + esc(PS.sheet.sales) : ''}${PS.by ? ' · added by ' + esc(PS.by) + (PS.at ? ' ' + esc(PS.at) : '') : ''}</div>
+      ${PS.sheet.delivery ? `<div class="pssrc">${esc(PS.sheet.delivery)}</div>` : ''}</div>
+      ${PS.file ? `<button class="psjob" data-act="psview" data-file="${esc(PS.file)}" data-t="Pull sheet">${icon('doc')}<span><b>Open the PDF</b><small>The pull sheet from Goodshuffle</small></span>${icon('chevR', 'chev')}</button>` : ''}
+      <div class="pspending" id="psPending" hidden></div>
+      ${PS.split && PS.split.length ? `<div class="pssplit">${icon('truck')}<span><b>Split load with ${PS.split.map(esc).join(', ')}.</b> Count only what goes on ${esc(PS.truck)}. A line is done when the trucks together have it all.</span></div>` : ''}
+      <p class="muted pshint">${psPU() ? 'Pickup check: tap a line when all of it is back on the truck. Tap <b>Count</b> if some aren’t coming back.' : 'Tap a line when all of it is on the truck. Tap <b>Count</b> if some are missing or you’re taking extras.'}</p>`;
+    h += psFilterHtml();
+    let shownAny = false;
+    PS.sheet.cats.forEach((c) => {
+      const list = c.items.filter(psShown);
+      if (!list.length) return;
+      shownAny = true;
+      const done = c.items.filter(psAddressed).length;
+      h += `<div class="pscat"><span>${esc(c.name)}</span><small>${done}/${c.items.length}</small></div><div class="card pslist">${list.map(psItemHtml).join('')}</div>`;
+    });
+    if (!shownAny) h += `<div class="card center"><p class="muted">${PS_FILTER === 'need' ? 'Nothing left: every line is on the trucks.' : 'Nothing counted on this truck yet.'}</p></div>`;
+    if (f && f.j.lc) h += `<div class="card"><div class="lcrow" data-lc="${esc(PS.key)}"><div class="lch">${icon('box')}Load check${PS.weekend ? ' · weekend: Loaded is enough' : ''}</div><div class="lcbtns">${lcRowInner(f.j)}</div></div></div>`;
+    if (psCanEdit()) h += `<button class="linkbtn" data-act="psadd" data-key="${esc(PS.key)}">Replace with an updated pull sheet</button>`;
+  }
+  h += `<button class="linkbtn" data-act="jobs">← Back to jobs</button>`;
+  app.innerHTML = h;
+  psPendingLine();
+}
+function psDrawItem(id) {
+  const row = document.querySelector(`.psitem[data-psid="${CSS.escape(id)}"]`);
+  const it = PS.sheet.cats.flatMap((c) => c.items).find((x) => x.id === id);
+  if (row && it) row.outerHTML = psItemHtml(it);
+  const head = $('#psHead .psprog'); if (head) head.outerHTML = psHeadHtml();
+  const fb = document.querySelector('.psfilter'); if (fb) fb.outerHTML = psFilterHtml();
+  document.querySelectorAll('.pscat').forEach((el) => { const c = PS.sheet.cats.find((x) => x.name === el.firstElementChild.textContent); if (c) el.querySelector('small').textContent = c.items.filter(psAddressed).length + '/' + c.items.length; });
+  psPendingLine();
+}
+/** Item tap: full count on, or off. Shows at once; saved in the background or queued without signal. */
+async function psSet(id, n, leave, ext, note) {
+  if (!PS || !PS.sheet) return;
+  const who = SIGNED || ME || '';
+  if (!SIGNED && !(typeof MGR_PIN === 'string' && MGR_PIN)) { toast('Sign in with your own account to check items, so it shows who loaded them.', true); return; }
+  if (PS.lc && PS.lc.verified && psRank() < 3) { toast('This job is already verified. Ask a manager to change it.', true); return; }
+  const before = PS.checks[id] ? Object.assign({}, PS.checks[id]) : null;
+  const n2 = new Date(), at = fmt12(`${pad(n2.getHours())}:${pad(n2.getMinutes())}`);
+  leave = !!leave && n > 0 && n + psOtherN(id) > ((PS.sheet.cats.flatMap((c) => c.items).find((x) => x.id === id) || {}).qty || 0);
+  ext = !!ext; note = String(note || '').trim().slice(0, 120);
+  if (n || ext || note) PS.checks[id] = { n, by: who, at, leave, ext, note }; else delete PS.checks[id];
+  try { if (navigator.vibrate) navigator.vibrate(12); } catch (e) {}
+  const q = psQ(); q.push({ t: 'item', key: PS.key, id, n, leave, ext, note, at, by: who, off: isOffline() }); psQSave(q);
+  psDrawItem(id);
+  psSyncBadge();
+  save('twPs:' + PS.key, PS);
+  const p = psProg();
+  if (p.total && p.addressed === p.total) setTimeout(psAllDone, 250);
+  if (isOffline()) { toast('No signal. Saved on this phone; it sends when there’s signal.'); return; }
+  psFlush().then(() => { if (!psQueued(PS.key, id)) return; if (isOffline()) return; }).catch(() => {});
+  void before;
+}
+function psSyncBadge() {
+  const f = lcFind(PS.key);
+  if (!f) return;
+  if (psPU()) f.j.psp = Object.assign({}, f.j.psp || {}, psProg()); else f.j.ps = Object.assign({}, f.j.ps || {}, psProg());
+  lcRedraw(f);
+}
+async function psAllDone() {
+  if (!PS || VIEW !== 'pullsheet') return;
+  if (psPU()) { toast('Every line is accounted for. Nice.'); return; }
+  const f = lcFind(PS.key);
+  const l = (f && f.j.lc) || PS.lc || {};
+  if (l.loaded) return;
+  const p = psProg();
+  const lead = psRank() >= 2;
+  if (!lead) { toast(`Every line is taken care of. A lead needs to tap Loaded.`); return; }
+  if (!(await ask('Everything on the truck?', `Every pull sheet line is taken care of (${p.done} loaded${p.external ? ', ' + p.external + ' external delivery' : ''}${p.short ? ', ' + p.short + ' short with a reason' : ''}). Is it all loaded, strapped down, and ready to roll? This marks the job Loaded as ${SIGNED || ME || 'you'}.`, 'Yes, mark Loaded'))) return;
+  psLoaded(`Pull sheet ${p.done}/${p.total} loaded${p.external ? ', ' + p.external + ' external' : ''}${p.short ? ', ' + p.short + ' short' : ''} · strapped, ready to roll`);
+}
+/** Saves the job's Loaded check from the pull sheet screen (queued without signal). */
+function psLoaded(note) {
+  const f = lcFind(PS.key);
+  const who = SIGNED || ME || '';
+  const n = new Date();
+  const lc = { by: who, at: fmt12(`${pad(n.getHours())}:${pad(n.getMinutes())}`), day: dayKeyFor(0), how: '' };
+  if (f) { f.j.lc = Object.assign({}, f.j.lc || {}, { loaded: lc }); lcRedraw(f); }
+  PS.lc = Object.assign({}, PS.lc || {}, { loaded: lc });
+  const q = psQ(); q.push({ t: 'lc', key: PS.key, step: 'loaded', undo: false, note, at: lc.at, by: who, off: isOffline() }); psQSave(q);
+  toast(isOffline() ? 'Loaded. Saved on this phone; it sends when there’s signal.' : 'Loaded check saved');
+  psFlush();
+}
+/** "Count": how many are actually on the truck. Fewer = short; more = spares, either coming back or left on site. */
+function psShort(id) {
+  const it = PS.sheet.cats.flatMap((c) => c.items).find((x) => x.id === id);
+  if (!it) return;
+  const cur = PS.checks[id] || null;
+  const oth = (PS.others || {})[id] || [], othN = psOtherN(id);
+  let val = cur ? cur.n : Math.max(0, psQty(it) - othN), leave = cur ? !!cur.leave : false;
+  let ext = !!(cur && cur.ext), why = cur && !cur.ext ? cur.note || '' : '';
+  const extWho = cur && cur.ext ? cur.note || '' : '';
+  const max = psQty(it) * 2 + 50;
+  const wrap = document.createElement('div');
+  wrap.className = 'sheetwrap';
+  wrap.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="How many are loaded"><div class="grp"><div class="msg"><b>How many ${esc(it.name)}?</b><span>${psPU() ? 'Bring back' : 'The pull sheet says'} ${psQty(it)}${psPU() && psQty(it) > it.qty ? ' (' + it.qty + ' + ' + (psQty(it) - it.qty) + ' spares left on site)' : ''}.${oth.length ? ' ' + oth.map((x) => esc(x.truck) + ' has ' + x.n).join(', ') + '.' : ''} Enter how many are on ${oth.length ? esc(PS.truck) : 'the truck'}${psPU() ? ' coming back' : ', extras included'}.</span>
+      <div class="psstep"><button type="button" data-d="-1" aria-label="One less">−</button><input type="number" inputmode="numeric" min="0" max="${max}" class="psnum" value="${val}"><button type="button" data-d="1" aria-label="One more">+</button></div>
+      <div class="psstate"></div>
+      <div class="psleave" hidden><button type="button" data-lv="0">Extras come back on the truck</button><button type="button" data-lv="1">Leave extras on site as spares</button></div>
+      <div class="psreasons" hidden><span class="pslbl">${psPU() ? 'Why isn’t all of it coming back?' : 'Why is it short?'}</span>${(psPU() ? PS_REASONS_PU : PS_REASONS).map((r) => `<button type="button" data-why="${esc(r)}">${esc(r)}</button>`).join('')}</div>
+      ${psRank() >= 2 ? `<div class="psextbox"><button type="button" class="psextbtn" data-ext="1">${icon('truck')}<span><b>${psPU() ? 'Picked up separately' : 'External delivery'}</b><small>${psPU() ? 'A vendor or another employee brings it back' : 'Sub-rental, or another employee brings it'}</small></span></button>
+        <input type="text" class="psextwho" maxlength="80" placeholder="Who’s bringing it? (vendor or name)" hidden></div>` : ''}</div>
+    <button data-r="1">Save count</button></div><button class="cancel" data-r="0">Cancel</button></div>`;
+  const inp = wrap.querySelector('.psnum');
+  const draw = () => {
+    val = Math.max(0, Math.min(max, Math.round(Number(inp.value) || 0)));
+    const st = wrap.querySelector('.psstate'), lv = wrap.querySelector('.psleave');
+    const t = val + othN;
+    st.className = 'psstate' + (t < psQty(it) ? ' short' : t > psQty(it) ? ' extra' : ' ok');
+    st.textContent = (othN ? `All trucks: ${t} of ${psQty(it)} · ` : '') + (val === 0 && !othN ? 'None loaded (clears the line)' : t < psQty(it) ? `${psQty(it) - t} short` : t > psQty(it) ? `${t - psQty(it)} extra (spares)` : 'Exactly what the pull sheet says');
+    lv.hidden = psPU() || !(t > psQty(it) && val > 0);
+    lv.querySelectorAll('[data-lv]').forEach((b) => b.classList.toggle('on', (b.dataset.lv === '1') === leave));
+    const rs = wrap.querySelector('.psreasons');
+    rs.hidden = !(t < psQty(it)) || ext;
+    rs.querySelectorAll('[data-why]').forEach((b) => b.classList.toggle('on', b.dataset.why === why));
+    const eb = wrap.querySelector('.psextbtn'), ew = wrap.querySelector('.psextwho');
+    if (eb) { eb.classList.toggle('on', ext); ew.hidden = !ext; }
+    if (ext) { st.textContent = (psPU() ? 'Picked up separately' : 'External delivery') + ': this line is taken care of' + (val ? ` (${val} on this truck)` : ''); st.className = 'psstate ext'; }
+  };
+  const done = (ok) => {
+    draw();
+    wrap.classList.remove('show'); setTimeout(() => wrap.remove(), 300);
+    if (!ok) return;
+    const t = val + othN;
+    const ew = wrap.querySelector('.psextwho');
+    if (ext) psSet(id, val, false, true, ew ? ew.value : '');
+    else psSet(id, val, leave, false, t < psQty(it) ? why : '');
+    if (!ext && t < psQty(it) && !why) toast('Saved. This line still needs a reason (or all of it loaded) before the job can be marked Loaded.', true);
+  };
+  wrap.addEventListener('click', (e) => {
+    const d = e.target.closest('[data-d]'); if (d) { e.stopPropagation(); inp.value = Math.max(0, (Number(inp.value) || 0) + Number(d.dataset.d)); draw(); return; }
+    const l = e.target.closest('[data-lv]'); if (l) { e.stopPropagation(); leave = l.dataset.lv === '1'; draw(); return; }
+    const w = e.target.closest('[data-why]'); if (w) { e.stopPropagation(); why = why === w.dataset.why ? '' : w.dataset.why; draw(); return; }
+    const x = e.target.closest('[data-ext]'); if (x) { e.stopPropagation(); ext = !ext; draw(); if (ext) setTimeout(() => wrap.querySelector('.psextwho').focus(), 50); return; }
+    const b = e.target.closest('[data-r]'); if (b) { e.stopPropagation(); done(b.dataset.r === '1'); } else if (e.target === wrap) done(false);
+  });
+  inp.addEventListener('input', draw);
+  const ewi = wrap.querySelector('.psextwho'); if (ewi) { ewi.value = extWho; ewi.addEventListener('keydown', (e) => e.stopPropagation()); }
+  wrap.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); });
+  document.body.appendChild(wrap);
+  draw();
+  requestAnimationFrame(() => { wrap.classList.add('show'); inp.focus(); inp.select(); });
+}
+
+/* ---------- Adding pull sheets (one job, or several PDFs at once from Today) ---------- */
+let PS_ADD = null; // { forKey, files: [{ name, sheet?, err? }] }
+function psPick(forKey) {
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.accept = 'application/pdf,.pdf'; inp.multiple = !forKey;
+  inp.style.display = 'none';
+  inp.addEventListener('change', () => { const fs = [...inp.files]; inp.remove(); if (fs.length) psRead(fs, forKey); });
+  document.body.appendChild(inp);
+  inp.click();
+}
+async function psRead(files, forKey) {
+  VIEW = 'psadd';
+  setChrome('psadd', 'Add pull sheets');
+  loading(`Reading ${files.length === 1 ? 'the pull sheet' : files.length + ' pull sheets'}…`);
+  PS_ADD = { forKey, files: [] };
+  for (const f of files.slice(0, 30)) {
+    try {
+      const sheet = psParse(await pdfText(f));
+      sheet.file = f.name;
+      PS_ADD.files.push(psCount(sheet) ? { name: f.name, sheet, file: f } : { name: f.name, err: 'No items found. Is this a Goodshuffle pull sheet?' });
+    } catch (e) {
+      PS_ADD.files.push({ name: f.name, err: readErrText(e) });
+    }
+  }
+  if (VIEW === 'psadd') renderPsAdd();
+}
+function psJobsFor(contract) {
+  const d = LAST_DATA;
+  if (!d) return [];
+  const out = [];
+  d.vehicles.forEach((v) => v.jobs.forEach((j) => { if (String(j.contract || '').replace(/\D/g, '') === contract && String(j.delPu || '').toUpperCase() !== 'PU') out.push(v.vehicle); }));
+  return out;
+}
+function renderPsAdd() {
+  const A = PS_ADD;
+  const want = A.forKey ? String((lcFind(A.forKey) || { j: {} }).j.contract || '').replace(/\D/g, '') : '';
+  let h = `<div class="ltitle"><h1>Add pull sheet${A.files.length === 1 ? '' : 's'}</h1><div class="lsub">Check it looks right, then save.</div></div>`;
+  A.files.forEach((f, i) => {
+    if (f.err) { h += `<div class="card"><b>${esc(f.name)}</b><p class="muted">${esc(f.err)}</p></div>`; return; }
+    const s = f.sheet, n = psCount(s), pcs = s.cats.reduce((a, c) => a + c.items.reduce((b, it) => b + it.qty, 0), 0);
+    const on = psJobsFor(s.contract);
+    const mismatch = want && s.contract !== want;
+    h += `<div class="card psprev${mismatch ? ' warn' : ''}"><div class="wthead"><b>${esc(s.title || f.name)}</b><span class="ppstat">#${esc(s.contract || '?')}</span></div>
+      <div class="wtmeta">${n} lines · ${pcs} pieces${on.length ? ' · on ' + on.map(esc).join(', ') + ' today' : ''}${s.delivery ? ' · ' + esc(s.delivery) : ''}</div>
+      ${mismatch ? `<p class="pswarn">${icon('alert')} This pull sheet is for #${esc(s.contract)}, but the job you opened is #${esc(want)}.</p>` : ''}
+      <ul class="ppitems">${s.cats.map((c) => `<li class="pscatli">${esc(c.name)}</li>` + c.items.map((it) => `<li${it.sub ? ' class="sub"' : ''}><b>${it.qty}</b> ${esc(it.name)}</li>`).join('')).join('')}</ul>
+      ${f.saved ? `<p class="psok">${icon('check')} ${esc(f.saved)}</p>` : `<div class="wtbtns"><button class="sbtn fill" data-act="pssave" data-i="${i}"${mismatch ? ' data-warn="1"' : ''}>Save pull sheet</button></div>`}</div>`;
+  });
+  const left = A.files.filter((f) => f.sheet && !f.saved).length;
+  if (left > 1) h += `<button class="sbtn fill wide" data-act="pssaveall">Save all ${left}</button>`;
+  h += `<div class="wtbtns" style="margin-top:12px"><button class="sbtn gray" data-act="psaddmore">Pick other PDFs</button></div>`;
+  h += `<button class="linkbtn" data-act="${A.forKey ? 'psback' : 'jobs'}">← Back</button>`;
+  app.innerHTML = h;
+}
+async function psSave(i, el) {
+  const f = PS_ADD && PS_ADD.files[i];
+  if (!f || !f.sheet || f.saved) return;
+  if (el && el.dataset.warn && !(await ask('Save it anyway?', `This pull sheet is for #${f.sheet.contract}, not the job you opened. It will be saved for #${f.sheet.contract}.`, 'Save anyway'))) return;
+  if (el) el.disabled = true;
+  try {
+    // The PDF itself goes along too, so crews can open the real pull sheet like a site map.
+    const send = Object.assign({}, f.sheet);
+    if (f.file && f.file.size <= 20 * 1024 * 1024) { try { send.b64 = await psFileB64(f.file); } catch (e) { /* the list still saves */ } }
+    const r = await callT('savePullSheet', 120000, PIN, send, typeof MGR_PIN === 'string' ? MGR_PIN : '', SIGNED || ME || '');
+    if (!r.ok) { if (el) el.disabled = false; toast(r.message, true); return false; }
+    f.saved = r.message;
+    renderPsAdd();
+    return true;
+  } catch (e) { if (el) el.disabled = false; if (isNetErr(e)) toast('No signal. Pull sheets need signal to save.', true); else handleErr(e); return false; }
+}
+async function psSaveAll() {
+  for (let i = 0; i < PS_ADD.files.length; i++) { const f = PS_ADD.files[i]; if (f.sheet && !f.saved) { const ok = await psSave(i); if (ok === false) return; } }
+  toast('Pull sheets saved');
+}
+/** Today header button for leads and managers. */
+function psAddAllBtn(d) {
+  if (!d || !d.loadChecks || !psCanEdit()) return '';
+  const jobs = d.vehicles.flatMap((v) => v.jobs).filter((j) => j.lc && String(j.delPu || '').toUpperCase() !== 'PU');
+  if (!jobs.length) return '';
+  const have = jobs.filter((j) => j.ps).length;
+  return `<button class="psaddall" data-act="psadd">${icon('doc')}<span>Pull sheets: ${have} of ${jobs.length} deliveries · Add PDFs</span>${icon('chevR', 'chev')}</button>`;
+}
+/** On each job card, above the Loaded / Verified buttons. */
+function psJobBtn(j) {
+  if (!j.lc) return '';
+  const pu = String(j.delPu || '').toUpperCase() === 'PU';
+  if (psWay() === 'pickup') {
+    if (pu) return j.psp ? psProgBtn(j, j.psp, 'Pickup check', 'back') : '';
+    if (!j.ps) return psCanEdit() ? `<button class="psjob none" data-act="psopen" data-key="${esc(j.key)}">${icon('doc')}<span><b>Pull sheet</b><small>None yet · tap to add</small></span>${icon('chevR', 'chev')}</button>` : '';
+    const view = j.ps.file
+      ? `<button class="psjob" data-act="psview" data-file="${esc(j.ps.file)}" data-t="${esc('Pull sheet · ' + (j.jobName || '#' + j.contract))}">${icon('doc')}<span><b>Pull sheet</b><small>Tap to open the PDF</small></span>${icon('chevR', 'chev')}</button>`
+      : `<button class="psjob" data-act="psopen" data-key="${esc(j.key)}">${icon('doc')}<span><b>Pull sheet · ${j.ps.total} lines</b><small>Tap to read. Items are checked at pickup.</small></span>${icon('chevR', 'chev')}</button>`;
+    return view + (psCanEdit() ? `<button class="linkbtn psrepl" data-act="psadd" data-key="${esc(j.key)}">Replace pull sheet</button>` : '');
+  }
+  if (pu) return '';
+  if (!j.ps) return psCanEdit() ? `<button class="psjob none" data-act="psopen" data-key="${esc(j.key)}">${icon('doc')}<span><b>Pull sheet</b><small>None yet · tap to add</small></span>${icon('chevR', 'chev')}</button>` : '';
+  return psProgBtn(j, j.ps, 'Pull sheet', 'lines');
+}
+function psProgBtn(j, p, label, word) {
+  const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
+  const ready = p.total && (p.addressed == null ? p.done : p.addressed) === p.total;
+  const split = p.split && p.split.length ? `<small>Split with ${p.split.map(esc).join(', ')} · ${p.mine || 0} lines on this truck</small>` : '';
+  return `<button class="psjob${ready ? ' ready' : ''}" data-act="psopen" data-key="${esc(j.key)}">${icon(ready ? 'check' : 'doc')}<span><b>${label} · ${p.done}/${p.total} ${word === 'back' ? 'lines back' : 'lines'}${p.external ? ' · ' + p.external + ' external' : ''}</b>
+    <i class="psmini"><i style="width:${pct}%"></i></i>${split}${p.short ? `<small class="psshortn">${p.short} short</small>` : ''}</span>${icon('chevR', 'chev')}</button>`;
+}
+
+function psFileB64(f) {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1] || ''); r.onerror = () => rej(r.error); r.readAsDataURL(f); });
+}
+/** Opens the uploaded pull sheet PDF full screen, the same way site maps open (Drive's viewer zooms on phones). */
+function psViewPdf(fileId, title) {
+  const el = mvShell(title || 'Pull sheet');
+  // Plain quotes on purpose: Google's page server strips anything after two slashes inside template strings.
+  const base = 'https:' + '//drive.google.com/file/d/' + encodeURIComponent(fileId);
+  el.querySelector('.mvopen').innerHTML = '<a href="' + esc(base + '/view') + '" target="_blank" rel="noopener">Drive</a>';
+  el.querySelector('.phvimg').innerHTML = '<iframe class="mvframe smframe" src="' + esc(base + '/preview') + '" allow="fullscreen" allowfullscreen title="Pull sheet"></iframe>';
+}
+
+/* ---------- Job summary: tap a job to see everything about it, with its plans and pull sheet (view or add) ---------- */
+let SUM_KEY = null;
+// Goodshuffle project page for a contract (the contract # is Goodshuffle's project id). Apps Script strips text after
+// a double slash inside template strings, so the address is built in plain quotes.
+const GS_PROJECT_URL = 'https:' + '//pro.goodshuffle.com/app/project/detail?id=';
+function gsUrl(contract, tab) { const c = String(contract || '').replace(/\D/g, ''); return c ? GS_PROJECT_URL + c + '&tab=' + (tab || 'files') : ''; }
+/** Office staff (sales, managers, owners) have Goodshuffle accounts, and so do some leads (named in Settings). */
+function gsCan() { return SIGNED ? !!((LAST_DATA && LAST_DATA.gsLinks) || isOfficeRole(ROLE)) : !!MGR_PIN; }
+function gsLinks(j) {
+  if (!gsCan() || !gsUrl(j.contract)) return '';
+  const a = (tab, label, sub) => '<a class="psjob gslink" target="_blank" rel="noopener" href="' + esc(gsUrl(j.contract, tab)) + '">' + icon('extlink') + '<span><b>' + label + '</b><small>' + sub + '</small></span>' + icon('chevR', 'chev') + '</a>';
+  return `<section class="card jssec"><div class="jshd"><span class="grow">${icon('extlink')}Goodshuffle</span><span class="muted">#${esc(String(j.contract))}</span></div>
+    ${a('files', 'Contract files', 'Contracts, permits, layouts and other files in Goodshuffle')}
+    ${a('contract', 'Contract', 'The order in Goodshuffle')}
+    <p class="muted jsnone">Opens Goodshuffle in your phone’s browser. The first time, Goodshuffle may ask you to sign in and then show its home page: sign in, come back here and tap the link again. After that it opens straight to this job.</p></section>`;
+}
+let SUM = null; // { key, maps, ps }
+function jsCanMaps() { return !!MGR_PIN && can('sitemaps'); }
+function jsKind(j) { return /DEL/.test(j.delPu || '') ? 'Delivery' : /PU/.test(j.delPu || '') ? 'Pickup' : (j.delPu || 'Job'); }
+async function openJobSum(key) {
+  const found = lcFind(key);
+  const j = found ? found.j : findJobInData(key);
+  if (!j) { toast('That job isn’t on this day any more. Refresh.', true); loadJobs(); return; }
+  SUM_KEY = key;
+  SUM = { key, maps: null, ps: null, mapsErr: '', psErr: '' };
+  VIEW = 'jobsum';
+  setChrome('jobsum', 'Job summary');
+  renderJobSum();
+  window.scrollTo(0, 0);
+  const contract = String(j.contract || '');
+  const s = SUM;
+  const a = callT('getSiteMaps', 30000, PIN, contract).then((r) => { s.maps = (r && r.maps) || []; })
+    .catch((e) => { s.maps = []; s.mapsErr = isNetErr(e) ? 'No signal. Plans load when you have signal.' : 'Plans couldn’t load.'; });
+  const b = j.lc ? callT('getPullSheet', 30000, PIN, key).then((r) => { s.ps = r && r.ok ? r : { none: true }; })
+    .catch((e) => { s.ps = { none: true }; s.psErr = isNetErr(e) ? 'No signal. The pull sheet loads when you have signal.' : 'The pull sheet couldn’t load.'; })
+    : Promise.resolve((s.ps = { off: true }));
+  a.then(() => { if (VIEW === 'jobsum' && SUM === s) renderJobSum(); });
+  b.then(() => { if (VIEW === 'jobsum' && SUM === s) renderJobSum(); });
+  jsRepLoad(s, j);
+}
+/* ---------- The crew's report on the Job summary: details, notes and photos, editable by the crew and managers ---------- */
+const JSR_TAGS = [['delivery', 'Setup'], ['pickup', 'Pickup'], ['damage', 'Damage'], ['delay', 'Delay'], ['other', 'Other']];
+async function jsRepLoad(s, j, quiet) {
+  s = s || SUM; j = j || jsJob();
+  if (!s || !j) return;
+  try {
+    const r = await callT('getJobReport', 30000, PIN, j.key, j.delPu || '');
+    if (SUM !== s) return;
+    const old = s.rep || [];
+    s.rep = (r && r.reports) || [];
+    s.repErr = '';
+    s.rep.forEach((x) => { const o = old.find((y) => y.vk === x.vk); x.thumbs = o && o.thumbs && o.photos.length === x.photos.length && o.photos.every((p, i) => p.id === x.photos[i].id) ? o.thumbs : null; });
+  } catch (e) { if (SUM !== s) return; if (!s.rep) { s.rep = []; s.repErr = isNetErr(e) ? 'No signal. The report loads when you have signal.' : 'The report couldn’t load.'; } }
+  if (VIEW === 'jobsum' && SUM === s && !s.noteEdit) renderJobSum();
+  (s.rep || []).forEach((x) => { if (x.photos.length && !x.thumbs) jsRepThumbs(s, x); });
+}
+async function jsRepThumbs(s, x) {
+  try {
+    const r = await callT('getJobReportThumbs', 60000, PIN, x.vk);
+    if (SUM !== s || !r.ok) return;
+    const map = {}; r.thumbs.forEach((t) => { map[t.id] = t.thumb; });
+    x.thumbs = map;
+    if (VIEW === 'jobsum' && !s.noteEdit) renderJobSum();
+  } catch (e) { /* the boxes stay plain */ }
+}
+function jsJob() { const f = lcFind(SUM_KEY); return f ? f.j : findJobInData(SUM_KEY); }
+function jsRepHtml(j) {
+  const s = SUM;
+  let h = `<section class="card jssec jsrep"><div class="jshd"><span class="grow">${icon('doc')}Crew report</span>${s && s.rep && s.rep.length ? `<span class="muted">${s.rep.length > 1 ? s.rep.length + ' trucks' : ''}</span>` : ''}</div>`;
+  if (!s || !s.rep) return h + `<div class="sk t" style="width:60%;height:14px;margin:8px 0"></div></section>`;
+  if (s.repErr) return h + `<p class="muted jsnone">${esc(s.repErr)}</p></section>`;
+  if (!s.rep.length) return h + `<p class="muted jsnone">No report sent yet. It shows here as soon as the crew sends it.</p></section>`;
+  h += s.rep.map((x) => {
+    const pill = x.status === 'Completed' ? `<span class="pill Completed">${icon('check')}Done</span>` : `<span class="pill NotCompleted">${esc(x.status || 'Sent')}</span>`;
+    const row = (label, val) => (val ? `<div class="jsrrow"><span>${label}</span><div>${val}</div></div>` : '');
+    const editing = s.noteEdit === x.vk;
+    const thumbs = x.photos.map((p) => {
+      const src = x.thumbs && x.thumbs[p.id];
+      return `<div class="jsrph"><button type="button" class="jsrimg" data-act="jsrview" data-vk="${esc(x.vk)}" data-i="${p.i}" aria-label="${esc(p.label)} photo">${src ? `<img src="${src}" alt="">` : `<span class="jsrph0">${icon('camera')}</span>`}<em>${esc(p.label)}</em></button>${x.canEdit ? `<button type="button" class="jsrdel" data-act="jsrdel" data-vk="${esc(x.vk)}" data-id="${esc(p.id)}" aria-label="Delete this photo">${icon('x')}</button>` : ''}</div>`;
+    }).join('');
+    return `<div class="jsr">
+      <div class="jsrhd"><b>${esc(x.vehicle)}</b>${pill}</div>
+      <p class="muted jsrby">Sent by <b>${esc(x.by || '–')}</b>${x.at ? ' · ' + esc(x.at) : ''}</p>
+      ${row('On site', x.arrive ? esc(x.arrive) + (x.leave ? ' – ' + esc(x.leave) : '') : '')}
+      ${row('Not done', esc(x.reason))}${row('Work done', esc(x.work))}${row('Outcome', esc(x.outcome))}
+      ${x.delay ? row('Delay', esc([x.delay.min ? x.delay.min + ' min' : '', x.delay.reason, x.delay.by ? 'on ' + x.delay.by : ''].filter(Boolean).join(' · '))) : ''}
+      ${x.runback ? row('Runback', esc([x.runback.reason, x.runback.items].filter(Boolean).join(' · '))) : ''}
+      ${row('Damage', esc(x.damage))}${row('Extra asked', esc(x.extra))}
+      <div class="jsrnotes"><div class="jsrnh"><span class="lbl2" style="margin:0">Notes</span>${x.canEdit && !editing ? `<button class="linkbtn" data-act="jsrnoteedit" data-vk="${esc(x.vk)}">${icon('pencil')}Edit</button>` : ''}</div>
+        ${editing ? `<textarea id="jsrNoteIn" rows="5" maxlength="4000">${esc(x.notes)}</textarea><div class="jsrbtns"><button class="sbtn fill" data-act="jsrnotesave" data-vk="${esc(x.vk)}">Save notes</button><button class="sbtn gray" data-act="jsrnotecancel">Cancel</button></div>`
+          : x.notes ? `<div class="pre">${linkPhones(x.notes)}</div>` : '<p class="muted jsnone" style="margin:4px 0">No notes.</p>'}</div>
+      <div class="jsrnh" style="margin-top:12px"><span class="lbl2" style="margin:0">Photos${x.photos.length ? ' · ' + x.photos.length : ''}</span></div>
+      ${x.photos.length ? `<div class="jsrgrid">${thumbs}</div>` : '<p class="muted jsnone" style="margin:4px 0">No photos.</p>'}
+      ${x.canEdit ? `<div class="jsradd">${s.addBusy === x.vk ? '<span class="muted">Saving photos…</span>' : `<select class="jsrtag" data-vk="${esc(x.vk)}" aria-label="What the photos show">${JSR_TAGS.map(([k, l]) => `<option value="${k}"${k === (/PU/.test(j.delPu || '') && !/DEL/.test(j.delPu || '') ? 'pickup' : 'delivery') ? ' selected' : ''}>${l}</option>`).join('')}</select>
+        <label class="sbtn gray">${icon('camera')}Take a photo<input type="file" accept="image/*" capture="environment" class="jsr-in" data-vk="${esc(x.vk)}" hidden></label>
+        <label class="sbtn gray">${icon('plus')}Add photos<input type="file" accept="image/*" multiple class="jsr-in" data-vk="${esc(x.vk)}" hidden></label>`}</div>` : ''}
+    </div>`;
+  }).join('');
+  return h + `</section>`;
+}
+async function jsRepSaveNotes(btn) {
+  const vk = btn.dataset.vk, s = SUM;
+  const text = ($('#jsrNoteIn') || {}).value || '';
+  btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const r = await callT('saveJobReportNotes', 30000, PIN, vk, { notes: text, by: SIGNED || ME || '' });
+    if (!r.ok) { toast(r.message, true); btn.disabled = false; btn.textContent = 'Save notes'; return; }
+    toast(r.message); s.noteEdit = '';
+    if (r.report) jsRepPut(s, r.report);
+    renderJobSum();
+  } catch (e) { btn.disabled = false; btn.textContent = 'Save notes'; if (isNetErr(e)) toast('No signal, so the notes weren’t saved. They’re still in the box.', true); else handleErr(e); }
+}
+function jsRepPut(s, rep) {
+  const i = (s.rep || []).findIndex((x) => x.vk === rep.vk);
+  const old = i !== -1 ? s.rep[i] : null;
+  rep.thumbs = old && old.thumbs ? old.thumbs : null;
+  if (i !== -1) s.rep[i] = rep; else (s.rep = s.rep || []).push(rep);
+  if (rep.photos.some((p) => !rep.thumbs || !(p.id in rep.thumbs))) jsRepThumbs(s, rep);
+}
+async function jsRepAdd(input) {
+  const vk = input.dataset.vk, s = SUM;
+  const files = [...(input.files || [])].slice(0, 12);
+  input.value = '';
+  if (!files.length) return;
+  const sel = document.querySelector(`.jsrtag[data-vk="${CSS.escape(vk)}"]`);
+  const tag = sel ? sel.value : 'delivery';
+  s.addBusy = vk; renderJobSum();
+  try {
+    const photos = [];
+    for (const f of files) { try { photos.push({ tag, dataUrl: await resizeImage(f, 1600), takenAt: new Date(f.lastModified || Date.now()).toISOString() }); } catch (x) { /* skip unreadable */ } }
+    if (!photos.length) { toast('Those photos couldn’t be read.', true); return; }
+    const r = await callT('addJobReportPhotos', 180000, PIN, vk, { photos, by: SIGNED || ME || '' });
+    toast(r.message, !r.ok);
+    if (r.ok && r.report) jsRepPut(s, r.report);
+  } catch (e) { if (isNetErr(e)) toast('No signal, so the photos weren’t added. Try again.', true); else handleErr(e); }
+  finally { s.addBusy = ''; if (VIEW === 'jobsum' && SUM === s) renderJobSum(); }
+}
+async function jsRepDelete(b) {
+  const vk = b.dataset.vk, id = b.dataset.id, s = SUM;
+  if (!(await ask('Delete this photo?', 'It comes off the report and goes to Drive’s trash, where a manager can restore it for 30 days.', 'Delete', true))) return;
+  try {
+    const r = await callT('removeJobReportPhoto', 60000, PIN, vk, id, { by: SIGNED || ME || '' });
+    toast(r.message, !r.ok);
+    if (r.ok && r.report) { jsRepPut(s, r.report); renderJobSum(); }
+  } catch (e) { if (isNetErr(e)) toast('No signal. Try again.', true); else handleErr(e); }
+}
+async function jsRepView(vk, i0) {
+  const el = mvShell('Report photos');
+  let i = Number(i0), count = 1;
+  const show = async () => {
+    el.querySelector('.phvimg').innerHTML = '<span class="phvload">Loading…</span>';
+    try {
+      const r = await callT('getJobReportPhoto', 45000, PIN, vk, i);
+      if (!MV || MV.el !== el) return;
+      if (!r.ok) { el.querySelector('.phvimg').innerHTML = `<span class="phvload">${esc(r.message)}</span>`; return; }
+      count = r.count || 1;
+      el.querySelector('.phvimg').innerHTML = `<div class="hofull"><div class="hobar"><span>${esc(r.label || '')}</span><span>${i + 1} of ${count}</span><span><button class="sbtn gray" data-go="${i - 1}"${i ? '' : ' disabled'} aria-label="Previous photo">${icon('chevL')}</button><button class="sbtn gray" data-go="${i + 1}"${i < count - 1 ? '' : ' disabled'} aria-label="Next photo">${icon('chevR')}</button></span></div><div class="hoimg"><img src="${r.data}" alt="Report photo"></div></div>`;
+    } catch (e) { if (MV && MV.el === el) el.querySelector('.phvimg').innerHTML = `<span class="phvload">${isNetErr(e) ? 'No signal. Try again when you have signal.' : 'The photo couldn’t load.'}</span>`; }
+  };
+  el.querySelector('.phvimg').onclick = (e) => { const g = e.target.closest('[data-go]'); if (g && !g.disabled) { i = Number(g.dataset.go); show(); } };
+  show();
+}
+document.addEventListener('change', (e) => { const t = e.target; if (t && t.classList && t.classList.contains('jsr-in')) jsRepAdd(t); });
+function renderJobSum() {
+  const key = SUM_KEY;
+  const found = lcFind(key);
+  const j = found ? found.j : findJobInData(key);
+  if (!j) return;
+  const truck = found ? found.v.vehicle : '';
+  const kind = jsKind(j);
+  const st = j.status;
+  const pill = st === 'Completed' ? `<span class="pill Completed">${icon('check')}Done</span>` : st === 'Not Completed' ? '<span class="pill NotCompleted">Not done</span>' : st === 'Pending' ? '<span class="pill Pending">Report due</span>' : '';
+  const trucks = [truck].concat(j.alsoOn || []).filter(Boolean);
+  let h = `<div class="ltitle"><h1 class="jsh1">${esc(j.jobName || 'Job')}</h1><div class="lsub">${esc(kind)} · #${esc(j.contract || '')}${LAST_DATA ? ' · ' + esc(String(LAST_DATA.label || '')) : ''}</div></div>`;
+  if (MGR_PIN && (can('fixall') || can('fixown') || can('review'))) h += `<button class="jsmanage" data-act="jobmanage" data-key="${esc(j.shareKey || j.key)}" data-from="sum">${icon('pencil')}<span><b>Manage this job</b><small>Report, photos, crew, scoring, runbacks and delays</small></span>${icon('chevR', 'chev')}</button>`;
+  // Details
+  h += `<section class="card jssec"><div class="jshd"><span class="grow">${icon('truck')}${trucks.length ? esc(trucks.join(' + ')) : 'Details'}</span>${pill}</div>
+    <div class="irows">${timesHtml(j)}${sparesHtml(j)}${docHtml(j)}${j.address ? mapsLink(j.address) : ''}</div>
+    ${(j.flags || []).length || (j.load && j.load.groups && j.load.groups.length) ? `<div class="items">${itemsInner(j)}${(j.flags || []).map((f) => `<span class="flag ${f.color}">${esc(f.text)}</span>`).join('')}</div>` : ''}
+    ${j.contacts && j.contacts.length ? `<div class="lbl2">Contacts</div><div class="pre">${linkPhones(j.contacts.join('\n'))}</div>` : ''}
+    ${j.notes ? `<div class="lbl2">Notes</div><div class="pre">${linkPhones(j.notes)}</div>` : ''}
+  </section>`;
+  h += jsRepHtml(j);
+  if (j.handoff) h += handoffHtml(j.handoff, j.key);
+  h += signSumHtml(j);
+  h += gsLinks(j);
+  // Plans: site plan, floor plan, other info
+  const maps = SUM && SUM.maps;
+  const canMaps = jsCanMaps();
+  h += `<section class="card jssec"><div class="jshd"><span class="grow">${icon('map')}Site maps and floor plans</span>${maps && maps.length ? `<span class="muted">${maps.length}</span>` : ''}</div>`;
+  if (!maps) h += `<div class="sk t" style="width:60%;height:14px;margin:8px 0"></div>`;
+  else if (SUM.mapsErr) h += `<p class="muted jsnone">${esc(SUM.mapsErr)}</p>`;
+  else if (!maps.length) h += `<p class="muted jsnone">None yet.${canMaps ? ' Add the site plan or floor plan below.' : ' Ask the office to add them.'}</p>`;
+  else h += maps.map((m, i) => `<button class="psjob" data-act="jsmap" data-i="${i}">${icon(m.type === 'PDF' ? 'doc' : 'camera')}<span><b>${esc(smTab(m, i))}</b><small>${esc(m.kind || 'Site plan')}${m.type ? ' · ' + esc(m.type) : ''}${m.by ? ' · added by ' + esc(m.by) : ''}</small></span>${icon('chevR', 'chev')}</button>`).join('');
+  if (canMaps) h += `<div class="jsadd">${[['Site plan', 'Site plan'], ['Floor plan', 'Floor plan'], ['Other', 'Other info']].map(([k, l]) => `<label class="sbtn gray${SUM && SUM.busy === k ? ' busy' : ''}">${icon('plus')}${SUM && SUM.busy === k ? 'Adding…' : l}<input type="file" class="jsmap-in" accept="application/pdf,.pdf,image/*" data-k="${k}" hidden></label>`).join('')}</div>`;
+  h += `</section>`;
+  // Pull sheet
+  const P = SUM && SUM.ps;
+  const early = OFFSET > 1 && !psCanEdit() && !(SIGNED && isOfficeRole(ROLE));
+  if (early) h += `<section class="card jssec"><div class="jshd"><span class="grow">${icon('doc')}Pull sheet</span></div><p class="muted jsnone">The pull sheet opens the day before the job.</p></section>`;
+  else if (!P || !P.off) {
+    const pu = kind === 'Pickup';
+    const canPs = psCanEdit();
+    h += `<section class="card jssec"><div class="jshd"><span class="grow">${icon('doc')}Pull sheet</span></div>`;
+    if (!P) h += `<div class="sk t" style="width:60%;height:14px;margin:8px 0"></div>`;
+    else {
+      const has = !!(P.file || P.sheet || j.ps || j.psp);
+      if (SUM.psErr) h += `<p class="muted jsnone">${esc(SUM.psErr)}</p>`;
+      if (P.file) h += `<button class="psjob" data-act="psview" data-file="${esc(P.file)}" data-t="${esc('Pull sheet · ' + (j.jobName || '#' + j.contract))}">${icon('doc')}<span><b>Open the PDF</b><small>The pull sheet from Goodshuffle${P.by ? ' · added by ' + esc(P.by) : ''}</small></span>${icon('chevR', 'chev')}</button>`;
+      if (pu && j.psp) h += psProgBtn(j, j.psp, 'Pickup check', 'back');
+      else if (!pu && j.ps && psWay() !== 'pickup') h += psProgBtn(j, j.ps, 'Pull sheet', 'lines');
+      else if (P.sheet && !P.file) h += `<button class="psjob" data-act="psopen" data-key="${esc(key)}">${icon('doc')}<span><b>Pull sheet list</b><small>Tap to read the items</small></span>${icon('chevR', 'chev')}</button>`;
+      if (!has && !SUM.psErr) h += `<p class="muted jsnone">None yet.${canPs ? ' Add the Goodshuffle pull sheet PDF below.' : ' Ask the office to add it.'}${pu && canPs ? ' The pickup check shows up once it’s added.' : ''}</p>`;
+      else if (has && !P.file && canPs && !SUM.psErr) h += `<p class="muted jsnone">No PDF saved with this pull sheet. Replace it once to be able to open the PDF.</p>`;
+      if (canPs) h += `<div class="jsadd"><button class="sbtn ${has ? 'gray' : 'fill'}" data-act="psadd" data-key="${esc(key)}">${icon('plus')}${has ? 'Replace pull sheet' : 'Add pull sheet PDF'}</button></div>`;
+    }
+    h += `</section>`;
+  }
+  h += `<button class="linkbtn" data-act="jobs">← Back to jobs</button>`;
+  app.innerHTML = h;
+}
+async function jsMapUpload(input) {
+  const f = input.files && input.files[0];
+  input.value = '';
+  if (!f || !SUM_KEY) return;
+  if (f.size > 20 * 1024 * 1024) { toast('That file is over 20 MB. Save a smaller PDF from Goodshuffle and try again.', true); return; }
+  const found = lcFind(SUM_KEY);
+  const j = found ? found.j : findJobInData(SUM_KEY);
+  if (!j) return;
+  const s = SUM, kind = input.dataset.k || '';
+  s.busy = kind; renderJobSum();
+  try {
+    const b64 = await psFileB64(f);
+    const r = await callT('addSiteMap', 120000, MGR_PIN, { contract: j.contract, job: j.jobName, name: f.name, mime: f.type, b64, kind });
+    s.busy = '';
+    if (!r || !r.ok) { toast((r && r.message) || 'Couldn’t add it.', true); if (SUM === s) renderJobSum(); return; }
+    toast(r.message || 'Added.');
+    j.maps = (j.maps || 0) + 1;
+    const m = await callT('getSiteMaps', 30000, PIN, String(j.contract || ''));
+    s.maps = (m && m.maps) || s.maps;
+    if (SUM === s && VIEW === 'jobsum') renderJobSum();
+  } catch (e) {
+    s.busy = ''; if (SUM === s && VIEW === 'jobsum') renderJobSum();
+    if (isNetErr(e)) toast('No signal, so it wasn’t added. Try again when you have signal.', true); else handleErr(e);
+  }
+}
+document.addEventListener('change', (e) => { if (e.target && e.target.classList && e.target.classList.contains('jsmap-in')) jsMapUpload(e.target); });
+
+/* ---------- Client sign-off on deliveries (being tested: Owners only until Settings turns it on for everyone) ---------- */
+const CS_REASONS = ['Drop-off, no one there', 'Only venue staff on site', 'Client left before we finished', 'Other'];
+let CS = null; // the sign screen: { key, absent, reason, photo, sheet, busy }
+function signOn() { return !!(LAST_DATA && LAST_DATA.signMode); }
+function signQ() { try { return JSON.parse(localStorage.getItem('twSignQ') || '[]'); } catch (e) { return []; } }
+function signQSet(q) { try { localStorage.setItem('twSignQ', JSON.stringify(q)); } catch (e) { toast('This phone is out of space, so the signature couldn’t be saved offline.', true); } }
+function signOf(j) {
+  const w = signQ().filter((x) => x.key === j.key).pop();
+  if (w) return { status: w.p.absent ? 'Not on site' : 'Signed', name: w.p.name || '', reason: w.p.reason || '', at: 'waiting', waiting: true };
+  return j.sign || null;
+}
+function signNeeded(j) { return signOn() && !/PU/.test(String(j.delPu || '').toUpperCase()) && !!j.contract; }
+function signLine(s) {
+  if (!s) return '';
+  const when = s.waiting ? (isOffline() ? 'saved on this phone, sends when there’s signal' : 'sending…') : s.at;
+  return s.status === 'Signed' ? `Signed by <b>${esc(s.name)}</b>${when ? ' · ' + esc(when) : ''}` : `Client not on site · ${esc(s.reason || '')}${when ? ' · ' + esc(when) : ''}`;
+}
+/** On the delivery job card, above the report button. */
+function signRow(j) {
+  if (!signNeeded(j)) return '';
+  const s = signOf(j);
+  if (s) return `<div class="csrow done"><span class="csic">${icon('check')}</span><span class="grow"><b>Client sign-off</b><small>${signLine(s)}</small></span><button class="linkbtn" data-act="csopen" data-key="${esc(j.key)}">Redo</button></div>`;
+  return `<button class="csrow" data-act="csopen" data-key="${esc(j.key)}"><span class="csic">${icon('pencil')}</span><span class="grow"><b>Client sign-off</b><small>Have the client sign for what was delivered</small></span>${icon('chevR', 'chev')}</button>`;
+}
+async function openSign(key) {
+  const found = lcFind(key);
+  const j = found ? found.j : findJobInData(key);
+  if (!j) { toast('That job isn’t on this day any more. Refresh.', true); loadJobs(); return; }
+  CS = { key, absent: false, reason: '', photo: null, sheet: undefined, busy: false, truck: found ? found.v.vehicle : '' };
+  VIEW = 'sign';
+  setChrome('sign', 'Client sign-off');
+  renderSign();
+  window.scrollTo(0, 0);
+  const s = CS;
+  try {
+    const r = await callT('getPullSheet', 20000, PIN, key);
+    s.sheet = r && r.ok && r.sheet ? r.sheet : null;
+  } catch (e) { s.sheet = isNetErr(e) ? 'offline' : null; }
+  if (CS === s && VIEW === 'sign') { const box = $('#csItems'); if (box) box.outerHTML = csItemsHtml(); }
+}
+function csItemsHtml() {
+  const s = CS && CS.sheet;
+  let inner;
+  if (s === undefined) inner = `<div class="sk t" style="width:60%;height:14px;margin:6px 0"></div><div class="sk t" style="width:45%;height:14px;margin:6px 0"></div>`;
+  else if (s === 'offline') inner = `<p class="muted jsnone">No signal, so the item list can’t load. The client can still sign.</p>`;
+  else if (!s || !s.cats) inner = `<p class="muted jsnone">No pull sheet uploaded for this job, so there’s no item list. The client can still sign.</p>`;
+  else inner = `<ul class="ppitems csitems">${s.cats.map((c) => `<li class="pscatli">${esc(c.name)}</li>` + c.items.map((it) => `<li${it.sub ? ' class="sub"' : ''}><b>${it.qty}</b> ${esc(it.name)}</li>`).join('')).join('')}</ul>`;
+  return `<div id="csItems">${inner}</div>`;
+}
+function renderSign() {
+  const found = lcFind(CS.key);
+  const j = found ? found.j : findJobInData(CS.key);
+  if (!j) return;
+  let h = `<div class="ltitle"><h1 class="jsh1">${esc(j.jobName || 'Delivery')}</h1><div class="lsub">Delivery · #${esc(j.contract || '')}${CS.truck ? ' · ' + esc(CS.truck) : ''}</div></div>`;
+  if (!CS.absent) {
+    h += `<section class="card jssec"><div class="jshd"><span class="grow">${icon('box')}What was delivered</span></div>${csItemsHtml()}</section>
+      <section class="card jssec cssign">
+        <p class="csstate">I received the items listed above, and I’m satisfied with the delivery and setup.</p>
+        <label class="lbl" for="csName">Client name</label>
+        <input id="csName" type="text" autocomplete="name" autocapitalize="words" placeholder="First and last name" maxlength="80">
+        <div class="cspadhd"><span class="lbl" style="margin:0">Signature</span><button type="button" class="linkbtn" data-act="csclear">Clear</button></div>
+        <div class="cspad"><canvas id="csPad" aria-label="Signature box. Sign with your finger."></canvas><span class="cshint">Sign here with your finger</span></div>
+        <button class="big" type="button" data-act="cssave">Save signature</button>
+      </section>
+      <button class="linkbtn csaway" data-act="csabsent">Client isn’t on site?</button>`;
+  } else {
+    h += `<section class="card jssec"><div class="jshd"><span class="grow">${icon('person')}Client not on site</span></div>
+      <p class="muted jsnone" style="margin-bottom:10px">No one to sign. Say why and take a photo of the setup, so the office can see what was left.</p>
+      <div class="chips csreasons">${CS_REASONS.map((r) => `<button type="button" class="csr${CS.reason === r ? ' on' : ''}" data-act="csreason" data-r="${esc(r)}">${esc(r)}</button>`).join('')}</div>
+      <label class="lbl" for="csNote">${CS.reason === 'Other' ? 'Why?' : 'Note (optional)'}</label>
+      <input id="csNote" type="text" maxlength="300" placeholder="${CS.reason === 'Other' ? 'What happened' : 'Who you left it with, where it is'}">
+      <label class="lbl">Photo of the setup</label>
+      ${CS.photo ? `<div class="thumbs"><div class="thumb"><img src="${CS.photo}" alt="Setup photo"></div></div>` : ''}
+      <label class="sbtn ${CS.photo ? 'gray' : 'fill'} csphoto">${icon('camera')}${CS.photo ? 'Retake photo' : 'Take a photo'}<input type="file" accept="image/*" capture="environment" class="csphoto-in" hidden></label>
+      <button class="big" type="button" data-act="cssave" style="margin-top:16px">Save</button>
+    </section>
+    <button class="linkbtn csaway" data-act="csabsent">← The client is here to sign</button>`;
+  }
+  const keepNote = ($('#csNote') || {}).value, keepName = ($('#csName') || {}).value;
+  app.innerHTML = h;
+  if (keepNote && $('#csNote')) $('#csNote').value = keepNote;
+  if (keepName && $('#csName')) $('#csName').value = keepName;
+  if (!CS.absent) csPadInit();
+}
+let CS_PAD = null;
+function csPadInit() {
+  const c = $('#csPad');
+  if (!c) return;
+  const r = c.getBoundingClientRect();
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr);
+  const g = c.getContext('2d');
+  g.scale(dpr, dpr); g.lineCap = 'round'; g.lineJoin = 'round'; g.lineWidth = 2.6; g.strokeStyle = '#111';
+  CS_PAD = { c, g, ink: 0, last: null };
+  const pt = (e) => { const b = c.getBoundingClientRect(); return { x: e.clientX - b.left, y: e.clientY - b.top }; };
+  c.addEventListener('pointerdown', (e) => { e.preventDefault(); try { c.setPointerCapture(e.pointerId); } catch (x) {} CS_PAD.last = pt(e); g.beginPath(); g.arc(CS_PAD.last.x, CS_PAD.last.y, 1.2, 0, 7); g.fillStyle = '#111'; g.fill(); CS_PAD.ink++; c.parentNode.classList.add('inked'); });
+  c.addEventListener('pointermove', (e) => { if (!CS_PAD.last) return; e.preventDefault(); const p = pt(e); g.beginPath(); g.moveTo(CS_PAD.last.x, CS_PAD.last.y); g.lineTo(p.x, p.y); g.stroke(); CS_PAD.last = p; CS_PAD.ink++; });
+  const up = () => { CS_PAD.last = null; };
+  c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up); c.addEventListener('pointerleave', up);
+}
+function csPadPng() {
+  // White background so the signature reads on any screen and in Drive.
+  const src = CS_PAD.c, out = document.createElement('canvas');
+  out.width = src.width; out.height = src.height;
+  const g = out.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, out.width, out.height); g.drawImage(src, 0, 0);
+  return out.toDataURL('image/png');
+}
+async function csSave(btn) {
+  if (!CS || CS.busy) return;
+  const p = { by: SIGNED || ME || '', clientId: 'cs' + Date.now() + Math.random().toString(36).slice(2, 7), signedAt: Date.now() };
+  if (CS.absent) {
+    const note = (($('#csNote') || {}).value || '').trim();
+    if (!CS.reason) { toast('Pick why the client isn’t there.', true); return; }
+    if (CS.reason === 'Other' && !note) { toast('Say why the client isn’t there.', true); return; }
+    if (!CS.photo) { toast('Take a photo of the setup first.', true); return; }
+    Object.assign(p, { absent: true, reason: CS.reason, note, photo: CS.photo });
+  } else {
+    const name = (($('#csName') || {}).value || '').trim();
+    if (name.length < 2) { toast('Have the client type their name.', true); $('#csName') && $('#csName').focus(); return; }
+    if (!CS_PAD || CS_PAD.ink < 8) { toast('Have the client sign in the box.', true); return; }
+    Object.assign(p, { name, sig: csPadPng() });
+  }
+  const key = CS.key;
+  const q = signQ().filter((x) => x.key !== key);
+  q.push({ key, p });
+  signQSet(q);
+  CS.busy = true;
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  const ok = await signFlush();
+  const back = SUM_KEY ? () => openJobSum(SUM_KEY) : () => loadJobs();
+  CS = null;
+  toast(ok === 'sent' ? (p.absent ? 'Saved: client not on site.' : 'Signed by ' + p.name + '.') : 'Saved on this phone. It sends when there’s signal.');
+  back();
+}
+let SIGN_FLUSHING = null;
+function signFlush() {
+  if (SIGN_FLUSHING) return SIGN_FLUSHING;
+  SIGN_FLUSHING = (async () => {
+    let q = signQ(), sent = false;
+    if (!q.length) return 'none';
+    for (const item of q.slice()) {
+      try {
+        const r = await callT('saveClientSign', 60000, PIN, item.key, item.p);
+        q = signQ().filter((x) => !(x.key === item.key && x.p.clientId === item.p.clientId));
+        signQSet(q);
+        if (r && r.ok) { const f = lcFind(item.key); if (f && r.sign) f.j.sign = r.sign; sent = true; }
+        else toast((r && r.message) || 'The client sign-off couldn’t be saved.', true);
+      } catch (e) {
+        if (isNetErr(e)) return 'queued';
+        q = signQ().filter((x) => !(x.key === item.key && x.p.clientId === item.p.clientId)); signQSet(q);
+        handleErr(e); return 'error';
+      }
+    }
+    return sent ? 'sent' : 'none';
+  })().finally(() => { SIGN_FLUSHING = null; });
+  return SIGN_FLUSHING;
+}
+window.addEventListener('online', () => { if (signQ().length) signFlush().then((r) => { if (r === 'sent' && VIEW === 'list') loadJobs(true); }); });
+/** Job summary section for a delivery. */
+function signSumHtml(j) {
+  if (!signNeeded(j)) return '';
+  const s = signOf(j);
+  const mgr = !!MGR_PIN && (can('media') || can('review') || can('damage'));
+  let h = `<section class="card jssec"><div class="jshd"><span class="grow">${icon('pencil')}Client sign-off</span>${s ? `<span class="pill ${s.status === 'Signed' ? 'Completed' : 'Pending'}">${s.status === 'Signed' ? 'Signed' : 'Not on site'}</span>` : ''}</div>`;
+  if (!s) h += `<p class="muted jsnone">Not signed yet.</p><div class="jsadd"><button class="sbtn fill" data-act="csopen" data-key="${esc(j.key)}">${icon('pencil')}Get the client’s signature</button></div>`;
+  else {
+    h += `<p class="jsnone">${signLine(s)}${s.by ? ` <span class="muted">· crew: ${esc(s.by)}</span>` : ''}</p>`;
+    if (mgr && s.sig) h += `<button class="psjob" data-act="csview" data-url="${esc(s.sig)}" data-t="Signature · ${esc(s.name)}">${icon('pencil')}<span><b>View signature</b><small>Saved in the job’s Drive folder</small></span>${icon('chevR', 'chev')}</button>`;
+    if (mgr && s.photo) h += `<button class="psjob" data-act="csview" data-url="${esc(s.photo)}" data-t="Setup photo (client not on site)">${icon('camera')}<span><b>View setup photo</b><small>Taken when the client wasn’t there</small></span>${icon('chevR', 'chev')}</button>`;
+    h += `<div class="jsadd"><button class="sbtn gray" data-act="csopen" data-key="${esc(j.key)}">Redo sign-off</button></div>`;
+  }
+  return h + `</section>`;
+}
+document.addEventListener('change', async (e) => {
+  if (!e.target || !e.target.classList || !e.target.classList.contains('csphoto-in')) return;
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!f || !CS) return;
+  try { CS.photo = await resizeImage(f, 1280); renderSign(); } catch (x) { toast('That photo couldn’t be read. Try again.', true); }
+});

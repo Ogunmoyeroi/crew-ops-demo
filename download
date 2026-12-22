@@ -1,0 +1,9 @@
+node_modules/
+.clasprc.json
+.clasp.json
+deployment-id.txt
+change-note.txt
+web/
+github-site/
+.DS_Store
+Thumbs.db

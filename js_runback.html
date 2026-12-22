@@ -1,0 +1,365 @@
+/* ---------- Report a runback (home screen button) ---------- */
+let RB = null;        // the runback being filled in
+let LAST_JOBS = null; // the home screen's data (open runbacks)
+let RBJOBS = null;    // recent jobs list from the server (also saved on this phone)
+let RB_TAB = 'recent';
+const RB_STEPS = [['rb_found', 'Problem found', 'When the crew noticed something was missing'], ['rb_left', 'Left the warehouse', 'When the runback drove out'], ['rb_arrived', 'Arrived on site', 'When it got to the job']];
+
+function rbHomeHtml(d) {
+  if (d && OFFSET === 0 && typeof setShopBadge === 'function') setShopBadge(d.shopDue || 0);
+  if (OFFSET > 0) return '';
+  const open = (d && d.runbacksOpen) || [];
+  return `<div class="rbhome">${open.map((r) => `<button class="rbopen" data-act="rbopen" data-id="${esc(r.id)}">
+      <span class="rbpulse" aria-hidden="true"></span>
+      <span class="grow"><b>Runback in progress</b><span class="muted">${esc(r.jobName || '#' + r.contract)} · ${r.left ? 'left ' + fmt12(r.left) : r.found ? 'found ' + fmt12(r.found) : 'started'}</span></span>
+      <span class="sbtn fill">Finish</span></button>`).join('')}
+    <button class="rbbtn" data-act="runback">${icon('truck')}<span>Report a runback</span>${icon('chevR', 'chev')}</button>
+    ${MGR_PIN && can('decorprep') && ACCESS && ACCESS.decorTeam ? `<button class="rbbtn wtbtn" data-act="partweek">${icon('check')}<span>Decor prep this week</span>${icon('chevR', 'chev')}</button>` : ''}</div>`;
+}
+
+function rbNew() { return { id: 'RB-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), job: null, times: {}, reason: '', dept: '', items: '', itemType: [], runBy: '', notes: '', locs: {} }; }
+function rbOffice() { return !!(RB && RB.source === 'Office'); }
+function rbSaveDraft() { if (RB) save('twRbDraft', Object.assign({ at: Date.now() }, RB)); } /* callers collect the form first */
+function rbClearDraft() { try { localStorage.removeItem('twRbDraft'); } catch (e) {} }
+
+/* office = true: sales or the office logging a runback from Operations > Runbacks. */
+async function openRunback(fromOpen, office) {
+  VIEW = 'runback';
+  setChrome('runback', 'Runback');
+  const draft = read('twRbDraft', null);
+  const fresh = draft && draft.at && Date.now() - draft.at < 12 * 3600000 && (draft.source === 'Office') === !!office;
+  if (fromOpen) RB = fromOpen;
+  else if (fresh) RB = draft;
+  else RB = Object.assign(rbNew(), office ? { source: 'Office' } : {});
+  if (!RB.locs) RB.locs = {};
+  if (!Array.isArray(RB.itemType)) RB.itemType = String(RB.itemType || '').split(/\s*,\s*/).filter(Boolean);
+  // Delivery photos use the job report's photo field (tag "runback"); they're kept on the phone until the runback is sent.
+  LAST_FORM = { kind: 'runback' };
+  PHOTOS.runback = [];
+  const rbId = RB.id;
+  idbGet('rbph:' + rbId).then((saved) => { if (saved && saved.length && RB && RB.id === rbId && !PHOTOS.runback.length) { PHOTOS.runback = saved; if (VIEW === 'runback') rbThumbsFill(); } });
+  RB_TAB = 'recent';
+  if (!RBJOBS) RBJOBS = read('twRbJobs', null);
+  renderRunback();
+  if (!isOffline()) {
+    try {
+      const d = await callT('getRunbackJobs', 20000, PIN);
+      RBJOBS = d;
+      save('twRbJobs', d);
+      if (VIEW === 'runback' && !RB.job) { rbCollect(); renderRunback(); }
+    } catch (e) { /* the saved list (if any) is still shown */ }
+  }
+}
+function rbOpenSaved(id) {
+  const r = ((LAST_JOBS && LAST_JOBS.runbacksOpen) || []).find((x) => x.id === id);
+  if (!r) { openRunback(); return; }
+  openRunback({ id: r.id, job: { key: r.jobKey, contract: r.contract, jobName: r.jobName, vehicle: r.vehicle, dateKey: r.dateKey }, dateKey: r.dateKey,
+    times: { rb_found: r.found || '', rb_left: r.left || '', rb_arrived: r.arrived || '' }, cause: r.cause || '', reason: r.reason, dept: r.dept, items: r.items, runBy: r.runBy, notes: r.notes,
+    clientNote: r.clientNote || '', bill: r.bill || '', itemType: String(r.itemType || '').split(/\s*,\s*/).filter(Boolean), existing: true });
+}
+
+function rbJobList(q) {
+  const days = (RBJOBS && RBJOBS.days) || [];
+  q = String(q || '').trim().toLowerCase();
+  const t = dayKeyFor(0), y = dayKeyFor(-1);
+  let h = '', n = 0;
+  days.forEach((d) => {
+    const jobs = d.jobs.filter((j) => !q || (j.jobName + ' ' + j.contract + ' ' + j.vehicle).toLowerCase().indexOf(q) !== -1);
+    if (!jobs.length) return;
+    h += `<div class="group-h">${d.dateKey === t ? 'Today' : d.dateKey === y ? 'Yesterday' : esc(d.label)}</div><div class="rows rbjobs">`;
+    jobs.forEach((j) => {
+      n++;
+      h += `<button class="rbjob" data-act="rbpick" data-key="${esc(j.key)}" data-d="${esc(d.dateKey)}"><span class="dot" style="background:${truckColor(j.vehicle)}"></span>
+        <span class="grow"><b>${esc(j.jobName)}</b><span class="muted">#${esc(j.contract || '–')} · ${esc(j.vehicle)}${/DEL/.test(j.delPu) ? ' · Delivery' : /PU/.test(j.delPu) ? ' · Pickup' : ''}</span></span>${icon('chevR', 'chev')}</button>`;
+    });
+    h += '</div>';
+  });
+  if (!RBJOBS) return `<p class="muted rbnote">${isOffline() ? 'No signal and no saved job list on this phone. Use the Contract # tab.' : 'Loading recent jobs…'}</p>`;
+  return n ? h : `<p class="muted rbnote">No recent job matches “${esc(q)}”. Try the Contract # tab.</p>`;
+}
+
+function rbTime(id) { const v = RB.times && RB.times[id]; return v || ''; }
+function rbCalcText() {
+  const m = (a, b) => { if (!a || !b) return null; const p = (x) => x.split(':').map(Number); const [ah, am] = p(a), [bh, bm] = p(b); let d = bh * 60 + bm - (ah * 60 + am); if (d < 0) d += 1440; return d; };
+  const dur = (n) => (n >= 60 ? `${Math.floor(n / 60)} hr ${n % 60 ? (n % 60) + ' min' : ''}`.trim() : `${n} min`);
+  const trip = m(rbTime('rb_left'), rbTime('rb_arrived')), wait = m(rbTime('rb_found'), rbTime('rb_arrived'));
+  const parts = [];
+  if (trip != null) parts.push(`Drive <b>${dur(trip)}</b>`);
+  if (wait != null) parts.push(`Crew waited <b>${dur(wait)}</b>`);
+  return parts.join(' · ');
+}
+
+function renderRunback() {
+  VIEW = 'runback';
+  setChrome('runback', 'Runback');
+  const J = RB.job;
+  const office = rbOffice();
+  if (office) { const bl = $('#backLbl'); if (bl) bl.textContent = 'Runbacks'; }
+  let h = office ? `<div class="ltitle"><h1>Log a runback</h1><div class="lsub">For a runback the office heard about: a client call, a driver’s text. It goes to the sales lead, the warehouse manager and leadership. If the crew never reports it in the app, it shows as <b>Not reported by the field</b>.</div></div>`
+    : `<div class="ltitle"><h1>Report a runback</h1><div class="lsub">A trip back to a job with something that was missing. Tap <b>Now</b> as each step happens. You can save after any step and finish later.</div></div>`;
+  // 1. Which job
+  h += `<div class="card rbcard"><h3><span class="rbn">1</span>Which job?</h3>`;
+  if (J) {
+    h += `<div class="rbpicked"><span class="dot" style="background:${truckColor(J.vehicle || '')}"></span><span class="grow"><b>${esc(J.jobName || 'Job')}</b>
+      <span class="muted">#${esc(J.contract || '–')}${J.vehicle ? ' · ' + esc(J.vehicle) : ''}${J.dateKey ? ' · ' + esc(niceShort(J.dateKey)) : ''}</span></span>
+      ${RB.existing ? '' : '<button class="sbtn" data-act="rbchange">Change</button>'}</div>`;
+  } else {
+    h += `<div class="seg" style="margin:4px 0 12px"><button class="${RB_TAB === 'recent' ? 'on' : ''}" data-act="rbtab" data-t="recent">Recent jobs</button><button class="${RB_TAB === 'contract' ? 'on' : ''}" data-act="rbtab" data-t="contract">Contract #</button></div>`;
+    if (RB_TAB === 'recent') {
+      h += `<input type="search" id="rbFind" placeholder="Search name, contract # or truck" autocomplete="off" value="${esc(RB.find || '')}"><div id="rbList">${rbJobList(RB.find)}</div>`;
+    } else {
+      h += `<div class="rbcfind"><input type="text" id="rbContract" inputmode="numeric" placeholder="e.g. 100000024" value="${esc(RB.cTyped || '')}"><button class="sbtn fill" data-act="rbfind">Find</button></div>
+        <div id="rbHits">${RB.hitsHtml || '<p class="muted rbnote">The number from Goodshuffle (the # after the job name).</p>'}</div>`;
+    }
+  }
+  h += `</div>`;
+  const recent = (!J && !office && RBJOBS && RBJOBS.recent) || [];
+  if (recent.length) {
+    h += `<div class="card rbcard rbrecent"><h3>${icon('camera')}Add photos to a runback you sent</h3>
+      <div class="rows rbjobs">${recent.map((r) => `<button class="rbjob" data-act="rbaddph" data-id="${esc(r.id)}"><span class="dot" style="background:${truckColor(r.vehicle || '')}"></span>
+        <span class="grow"><b>${esc(r.jobName || 'Job')}</b><span class="muted">#${esc(r.contract || '–')}${r.vehicle ? ' · ' + esc(r.vehicle) : ''} · <span>${esc(niceShort(r.dateKey))}</span> · <span>${r.photos ? r.photos + (r.photos === 1 ? ' photo' : ' photos') : 'no photos yet'}</span></span></span>
+        <span class="sbtn">Add photos</span></button>`).join('')}</div></div>`;
+  }
+  // 2. Times
+  h += `<div class="card rbcard"><h3><span class="rbn">2</span>Times${office ? ' <span class="muted" style="font-weight:400;font-size:14px">if you know them</span>' : ''}</h3>
+    ${RB_STEPS.map(([id, label, hint]) => `<div class="rbstep${rbTime(id) ? ' set' : ''}">
+      <span class="rbcheck">${rbTime(id) ? icon('check') : ''}</span>
+      <span class="grow"><b>${label}</b><span class="muted">${hint}</span></span>
+      ${rbTime(id) ? `<input type="time" step="60" id="${id}" value="${esc(rbTime(id))}" aria-label="${label}">${id === 'rb_arrived' && !office ? `<button class="sbtn rbphjump" data-act="rbphjump" aria-label="Delivery photos">${icon('camera')}</button>` : ''}` : `<input type="time" step="60" id="${id}" value="" aria-label="${label}" hidden><button class="sbtn fill rbnow" data-act="rbnow" data-f="${id}">Now</button><button class="linkbtn rbtype" data-act="rbtype" data-f="${id}">Type</button>`}
+    </div>`).join('')}
+    <div class="calc" id="rbCalc">${rbCalcText()}</div></div>`;
+  // 3. What happened
+  const cz = RB.cause || '';
+  h += `<div class="card rbcard"><h3><span class="rbn">3</span>What happened?</h3>
+    <label class="lbl" style="margin-top:0">Whose mistake was it?</label>
+    <div class="rbcausepick">${[['Tentwell', 'Tentwell', 'One of our departments missed something'], ['Client', 'Client', 'The client changed or added something']].map(([v, t, s]) => `<button type="button" class="rbcausebtn${cz === v ? ' on' : ''}" aria-pressed="${cz === v}" data-act="rbcause" data-v="${v}"><b>${t}</b><small>${s}</small></button>`).join('')}</div>
+    ${!cz ? '' : `<label class="lbl">What happened?</label>
+    ${chips('rbReason', cz === 'Client' ? OPT.rbReasonClient : OPT.rbReasonTw, false, RB.reason ? [RB.reason] : [])}
+    <label class="lbl">What items?</label>
+    <input type="text" id="rb_items" placeholder="e.g. (4) 8' banquet tables" value="${esc(RB.items || '')}">
+    <label class="lbl">What kind of item? <span class="muted" style="font-weight:400">Tick every kind on the trip</span></label>
+    ${chips('rbItemType', OPT.rbItemType, true, RB.itemType || [])}
+    ${cz === 'Tentwell' ? `<label class="lbl">Which departments does it trace back to? <span class="muted" style="font-weight:400">Tick every one that missed something</span></label>
+    ${chips('rbDept', OPT.rbDept.filter((d) => d !== 'Client'), true, RB.dept ? String(RB.dept).split(/\s*,\s*/).filter((d) => d !== 'Client') : [])}` : `<label class="lbl">What did the client say? <span class="muted" style="font-weight:400">Goes to the sales lead</span></label>
+    <textarea id="rb_client" rows="2" placeholder="e.g. Added 2 more tables when we got there">${esc(RB.clientNote || '')}</textarea>
+    <label class="lbl">Bill the client for the trip?</label>
+    ${chips('rbBill', OPT.rbBill, false, [RB.bill || 'Sales lead decides'])}`}
+    <label class="lbl">Who ran it?</label>
+    ${chips('rbBy', OPT.rbBy, false, RB.runBy ? [RB.runBy] : [])}
+    <label class="lbl">Notes for the team <span class="muted">(optional)</span></label>
+    <textarea id="rb_notes" rows="2" placeholder="Anything the office or sales lead should know">${esc(RB.notes || '')}</textarea>`}</div>`;
+  // 4. Delivery photos (crew, once it got there; the office any time, e.g. one the driver texted)
+  if (office || rbTime('rb_arrived')) {
+    h += `<div class="card rbcard" id="rbPhotos"><h3><span class="rbn">4</span>${office ? 'Photos' : 'Delivery photos'} <span class="muted" style="font-weight:400;font-size:14px">optional</span></h3>
+      <p class="muted" style="margin:0 0 4px">${office ? 'A photo of the drop-off, like one the driver texted.' : 'Like a drop-off: show what was brought and where it was left.'} Up to ${RB_MAX_PH}. You can add more later.</p>
+      ${photoField('runback', ' ').replace('<label class="lbl"> </label>', '')}</div>`;
+  }
+  const final = office || !!rbTime('rb_arrived');
+  h += `<div class="actionbar"><button class="big" id="rbSave" data-act="rbsave">${final ? 'Send runback' : 'Save · finish later'}</button></div>`;
+  app.innerHTML = h;
+  const f = document.getElementById('rbFind');
+  if (f) f.oninput = () => { RB.find = f.value; document.getElementById('rbList').innerHTML = rbJobList(f.value); };
+  RB_STEPS.forEach(([id]) => { const el = document.getElementById(id); if (el) el.onchange = () => { RB.times[id] = el.value; rbSaveDraft(); renderRunback(); }; });
+  ['rb_items', 'rb_notes', 'rb_client'].forEach((id) => { const el = document.getElementById(id); if (el) el.oninput = () => { rbCollect(); rbSaveDraft(); }; });
+  rbThumbsFill();
+  const c = document.getElementById('rbContract');
+  if (c) { c.oninput = () => { RB.cTyped = c.value; }; c.onkeydown = (e) => { if (e.key === 'Enter') rbFind(); }; }
+}
+function niceShort(k) { const d = new Date(k + 'T12:00:00'); return k === dayKeyFor(0) ? 'Today' : k === dayKeyFor(-1) ? 'Yesterday' : d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }); }
+function rbCollect() {
+  if (!RB || VIEW !== 'runback') return;
+  const g = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : null; };
+  if (g('rb_items') != null) RB.items = g('rb_items');
+  if (g('rb_notes') != null) RB.notes = g('rb_notes');
+  if (g('rb_client') != null) RB.clientNote = g('rb_client');
+  const r = one('rbReason'), dp = RB.cause === 'Client' ? 'Client' : vals('rbDept').join(', '), by = one('rbBy');
+  if (document.querySelector('.chips[data-group="rbReason"]')) { RB.reason = r; RB.dept = dp; RB.runBy = by; }
+  if (document.querySelector('.chips[data-group="rbBill"]')) RB.bill = one('rbBill');
+  if (document.querySelector('.chips[data-group="rbItemType"]')) RB.itemType = vals('rbItemType');
+  RB_STEPS.forEach(([id]) => { const v = g(id); if (v != null) RB.times[id] = v; });
+}
+function rbSync() { rbCollect(); rbSaveDraft(); }
+function rbNow(id) {
+  rbCollect();
+  const n = new Date();
+  RB.times[id] = `${pad(n.getHours())}:${pad(n.getMinutes())}`;
+  rbSaveDraft();
+  renderRunback();
+  if (id === 'rb_arrived') setTimeout(rbPhJump, 150); // dropped off: straight to the delivery photos
+}
+function rbPhJump() {
+  const c = document.getElementById('rbPhotos');
+  if (!c) return;
+  c.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  c.classList.remove('rbflash'); void c.offsetWidth; c.classList.add('rbflash');
+}
+function rbType(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.hidden = false;
+  el.parentElement.querySelectorAll('.rbnow, .rbtype').forEach((b) => b.remove());
+  el.focus();
+  try { el.showPicker && el.showPicker(); } catch (e) {}
+}
+function rbPick(key, dk) {
+  rbCollect();
+  const day = ((RBJOBS && RBJOBS.days) || []).find((d) => d.dateKey === dk);
+  const j = day && day.jobs.find((x) => x.key === key);
+  if (!j) return;
+  RB.job = { key: j.key, contract: j.contract, jobName: j.jobName, vehicle: j.vehicle, dateKey: dk };
+  rbSaveDraft();
+  renderRunback();
+  window.scrollTo(0, 0);
+}
+async function rbFind() {
+  const c = (document.getElementById('rbContract') || {}).value || '';
+  const digits = c.replace(/[^\d]/g, '');
+  if (digits.length < 4) { toast('Type the contract # (at least 4 digits).', true); return; }
+  RB.cTyped = c;
+  const box = document.getElementById('rbHits');
+  box.innerHTML = '<p class="muted rbnote">Looking it up…</p>';
+  let hits = [];
+  try {
+    if (isOffline()) throw new Error('offline');
+    const r = await callT('findRunbackContract', 20000, PIN, digits);
+    if (!r.ok) { box.innerHTML = `<p class="muted rbnote">${esc(r.message)}</p>`; return; }
+    hits = r.hits || [];
+  } catch (e) {
+    /* no signal: search the jobs saved on this phone */
+    ((RBJOBS && RBJOBS.days) || []).forEach((d) => d.jobs.forEach((j) => { if (String(j.contract).replace(/[^\d]/g, '').indexOf(digits) !== -1) hits.push(Object.assign({ dateKey: d.dateKey, label: d.label }, j)); }));
+  }
+  RB.hits = hits;
+  RB.hitsHtml = (hits.length ? `<div class="rows rbjobs">${hits.map((j, i) => `<button class="rbjob" data-act="rbhit" data-i="${i}"><span class="dot" style="background:${truckColor(j.vehicle)}"></span>
+      <span class="grow"><b>${esc(j.jobName)}</b><span class="muted">#${esc(j.contract)} · ${esc(j.vehicle)} · ${esc(niceShort(j.dateKey))}</span></span>${icon('chevR', 'chev')}</button>`).join('')}</div>` : `<p class="muted rbnote">#${esc(digits)} isn’t on the schedule for the last 4 months.</p>`) +
+    `<div class="rbmanual"><label class="lbl">Not listed? Use #${esc(digits)} with a job name</label><div class="rbcfind"><input type="text" id="rbManualName" placeholder="Job or client name"><button class="sbtn" data-act="rbmanual" data-c="${esc(digits)}">Use it</button></div></div>`;
+  box.innerHTML = RB.hitsHtml;
+}
+function rbHit(i) {
+  const j = (RB.hits || [])[Number(i)];
+  if (!j) return;
+  rbCollect();
+  RB.job = { key: j.key, contract: j.contract, jobName: j.jobName, vehicle: j.vehicle, dateKey: j.dateKey };
+  rbSaveDraft();
+  renderRunback();
+}
+function rbManual(c) {
+  const name = ((document.getElementById('rbManualName') || {}).value || '').trim();
+  if (!name) { toast('Add the job or client name.', true); return; }
+  rbCollect();
+  RB.job = { key: '', contract: c, jobName: name, vehicle: '', dateKey: '' };
+  rbSaveDraft();
+  renderRunback();
+}
+async function rbSend(btn) {
+  rbCollect();
+  const T = RB.times;
+  if (!RB.job) { toast('Pick the job first (step 1).', true); window.scrollTo(0, 0); return; }
+  if (!RB.cause) { toast('Pick whose mistake it was: Tentwell or Client (step 3).', true); return; }
+  if (!RB.reason) { toast('Pick what happened (step 3).', true); return; }
+  const office = rbOffice();
+  if (!office && !T.rb_found && !T.rb_left) { toast('Tap Now for the first step that happened (step 2).', true); return; }
+  if (!office && T.rb_arrived && !T.rb_left) { toast('Add when the runback left the warehouse.', true); return; }
+  if ((office || T.rb_arrived) && !RB.items) { toast('Add what items were brought.', true); return; }
+  if ((office || T.rb_arrived) && !(RB.itemType || []).length) { toast('Tick what kind of item it was (step 3).', true); return; }
+  const p = { id: RB.id, clientId: 'rbc-' + RB.id + '-' + Date.now(), dateKey: RB.dateKey || dayKeyFor(0), jobKey: RB.job.key, contract: RB.job.contract, jobName: RB.job.jobName, vehicle: RB.job.vehicle,
+    found: T.rb_found || '', left: T.rb_left || '', arrived: T.rb_arrived || '', cause: RB.cause, reason: RB.reason, dept: RB.cause === 'Client' ? 'Client' : RB.dept, items: RB.items, runBy: RB.runBy, notes: RB.notes,
+    clientNote: RB.cause === 'Client' ? RB.clientNote || '' : '', bill: RB.cause === 'Client' ? RB.bill || 'Sales lead decides' : '', by: SIGNED || '',
+    itemType: RB.itemType || [], locs: RB.locs || {}, source: office ? 'Office' : '', mtok: office ? MGR_PIN : '', lang: LANG === 'es' && !office ? 'es' : '' };
+  const phs = office || T.rb_arrived ? (PHOTOS.runback || []).slice(0, RB_MAX_PH) : [];
+  p.photoCount = phs.length;
+  if (isOffline()) { rbSaveDraft(); toast('No signal. The runback is saved on this phone. Tap the button again when you have signal.', true); return; }
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.textContent = 'Saving…';
+  try {
+    const r = await callT('saveRunback', 30000, PIN, p);
+    if (!r.ok) { toast(r.message || 'Couldn’t save', true); btn.disabled = false; btn.textContent = label; return; }
+    rbClearDraft();
+    // Photos go up one at a time in the background (and wait for signal), like job report photos.
+    for (let i = 0; i < phs.length; i++) {
+      await queueItem('uploadPhoto', { clientId: newId(), savedAt: Date.now(), kind: 'runback', runbackId: RB.id, photo: phs[i], photoTag: 'runback', photoNumber: i + 1,
+        dateKey: p.dateKey, contract: p.contract, jobName: p.jobName, vehicle: p.vehicle }, 'Runback photo for ' + (p.jobName || '#' + p.contract));
+    }
+    if (phs.length) { idbDel('rbph:' + RB.id); PHOTOS.runback = []; setTimeout(flushOutbox, 300); }
+    RB = null;
+    toast(office ? 'Runback logged. The sales lead, warehouse and leadership were emailed.' : r.message || 'Saved');
+    if (phs.length) setTimeout(() => toast(phs.length === 1 ? 'Delivery photo uploading.' : `${phs.length} delivery photos uploading.`), 2600);
+    if (office) { MGR_LAST = null; RBR = null; loadRbReview(); } else loadJobs();
+  } catch (e) {
+    btn.disabled = false; btn.textContent = label;
+    if (isNetErr(e)) { rbSaveDraft(); toast('No signal. The runback is saved on this phone. Tap the button again when you have signal.', true); return; }
+    handleErr(e);
+  }
+}
+
+/* Delivery photos on the runback: the thumbnails, and keeping them on the phone (at most RB_MAX_PH). */
+const RB_MAX_PH = 6;
+function rbThumbsFill() {
+  const box = document.getElementById('thumbs_runback'), info = document.getElementById('photo_runback');
+  const list = (PHOTOS && PHOTOS.runback) || [];
+  if (!box) return;
+  box.innerHTML = list.map((ph, i) => `<div class="thumb"><img src="${ph.dataUrl}" alt=""><button type="button" data-act="unphoto" data-tag="runback" data-i="${i}" aria-label="Remove photo">✕</button></div>`).join('');
+  if (info) info.textContent = list.length ? `${list.length} photo${list.length === 1 ? '' : 's'} added` : '';
+}
+function rbPhotosChanged() {
+  if (!RB || !PHOTOS.runback) return;
+  if (PHOTOS.runback.length > RB_MAX_PH) { PHOTOS.runback = PHOTOS.runback.slice(0, RB_MAX_PH); toast(`Up to ${RB_MAX_PH} photos on a runback.`, true); }
+  idbPut('rbph:' + RB.id, PHOTOS.runback);
+}
+
+/* ---------- Add photos to a runback after it was sent (crew: Report a runback screen; office: Operations > Runbacks) ---------- */
+let RBADD = null; // { id, jobName, contract, vehicle, dateKey, have, from: 'crew' | 'mgr' }
+const RB_PHOTO_LIMIT = 12;
+function rbAddFind(id) { return ((RBJOBS && RBJOBS.recent) || []).find((r) => r.id === id) || null; }
+function openRbAdd(rec) {
+  if (!rec || !rec.id) return;
+  RBADD = Object.assign({ from: 'crew', have: 0 }, rec);
+  VIEW = 'rbadd';
+  setChrome('rbadd', 'Add photos');
+  const bl = $('#backLbl'); if (bl) bl.textContent = RBADD.from === 'mgr' ? 'Runbacks' : 'Runback';
+  LAST_FORM = { kind: 'rbadd', rec: RBADD };
+  PHOTOS.rbadd = [];
+  const id = RBADD.id;
+  idbGet('rbadd:' + id).then((saved) => { if (saved && saved.length && RBADD && RBADD.id === id && !PHOTOS.rbadd.length) { PHOTOS.rbadd = saved; rbAddThumbs(); } });
+  const left = Math.max(0, RB_PHOTO_LIMIT - (RBADD.have || 0));
+  app.innerHTML = `<div class="ltitle"><h1>Add photos</h1><div class="lsub">To a runback that was already sent. They go in the job’s photo folder and show on the runback in Operations.</div></div>
+    <div class="card rbcard"><div class="rbpicked"><span class="dot" style="background:${truckColor(RBADD.vehicle || '')}"></span><span class="grow"><b>${esc(RBADD.jobName || 'Job')}</b>
+      <span class="muted">#${esc(RBADD.contract || '–')}${RBADD.vehicle ? ' · ' + esc(RBADD.vehicle) : ''}${RBADD.dateKey ? ` · <span>${esc(niceShort(RBADD.dateKey))}</span>` : ''} · <span>${RBADD.have ? RBADD.have + (RBADD.have === 1 ? ' photo' : ' photos') + ' so far' : 'no photos yet'}</span></span></span></div></div>
+    <div class="card rbcard">${left ? `${photoField('rbadd', 'Photos')}<p class="muted" style="margin:6px 0 0;font-size:13px">Up to ${Math.min(RB_MAX_PH, left)} at a time.</p>` : `<p class="muted" style="margin:0">This runback already has ${RB_PHOTO_LIMIT} photos.</p>`}</div>
+    ${left ? `<div class="actionbar"><button class="big" data-act="rbaddsend">Upload photos</button></div>` : ''}`;
+  rbAddThumbs();
+  window.scrollTo(0, 0);
+}
+function rbAddThumbs() {
+  const box = document.getElementById('thumbs_rbadd'), info = document.getElementById('photo_rbadd');
+  const max = Math.min(RB_MAX_PH, Math.max(0, RB_PHOTO_LIMIT - ((RBADD && RBADD.have) || 0)));
+  if (PHOTOS.rbadd && PHOTOS.rbadd.length > max) { PHOTOS.rbadd = PHOTOS.rbadd.slice(0, max); toast(`Up to ${max} photos at a time.`, true); }
+  if (RBADD) idbPut('rbadd:' + RBADD.id, PHOTOS.rbadd || []);
+  if (!box) return;
+  const list = PHOTOS.rbadd || [];
+  box.innerHTML = list.map((ph, i) => `<div class="thumb"><img src="${ph.dataUrl}" alt=""><button type="button" data-act="unphoto" data-tag="rbadd" data-i="${i}" aria-label="Remove photo">✕</button></div>`).join('');
+  if (info) info.textContent = list.length ? `${list.length} photo${list.length === 1 ? '' : 's'} ready` : '';
+}
+async function rbAddSend(btn) {
+  const R = RBADD, phs = (PHOTOS.rbadd || []).slice();
+  if (!R) return;
+  if (!phs.length) { toast('Take or pick a photo first.', true); return; }
+  btn.disabled = true;
+  for (let i = 0; i < phs.length; i++) {
+    await queueItem('uploadPhoto', { clientId: newId(), savedAt: Date.now(), kind: 'runback', runbackId: R.id, photo: phs[i], photoTag: 'runback', photoNumber: (R.have || 0) + i + 1,
+      dateKey: R.dateKey || dayKeyFor(0), contract: R.contract, jobName: R.jobName, vehicle: R.vehicle }, 'Runback photo for ' + (R.jobName || '#' + R.contract));
+  }
+  idbDel('rbadd:' + R.id);
+  PHOTOS.rbadd = [];
+  setTimeout(flushOutbox, 300);
+  toast(phs.length === 1 ? 'Photo uploading. It shows on the runback in a minute.' : `${phs.length} photos uploading. They show on the runback in a minute.`);
+  // The saved count on this phone goes up now, so the list is right before the server answers.
+  const hit = rbAddFind(R.id); if (hit) hit.photos = (hit.photos || 0) + phs.length;
+  rbAddBack();
+}
+function rbAddBack() {
+  const from = RBADD && RBADD.from;
+  RBADD = null; LAST_FORM = null;
+  if (from === 'mgr' && typeof loadRbReview === 'function') { if (typeof MGR_LAST !== 'undefined') MGR_LAST = null; RBR = null; loadRbReview(); }
+  else openRunback();
+}
